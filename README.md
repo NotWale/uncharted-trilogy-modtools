@@ -1,5 +1,6 @@
 # ucmt: Uncharted Nathan Drake Collection modding tool
 
+Two-way 3D model exporter/importer, texture editor, and Blender modding tool for Uncharted: The Nathan Drake Collection (PS4 / PC Port).
 This is built mainly for the Linux Port (unreleased) and Windows (though untested) of the Uncharted Trilogy by [Mevlock](https://github.com/Mevlock/uncharted_pc-dev).
 It works best with an edited version of the Port that accepts ucmods, but should work without it too.
 
