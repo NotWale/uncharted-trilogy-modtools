@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+
+# What ./build.sh makes and downloads
+/build/work/
+/dist/
+
+# Your own mods, and everything exported from the game (game content does not belong in here)
+/mods/
+/models/
+/work/
+/*_textures/
+/*_list.txt
+*.ucmod
+*.glb
+*.pak
+*.dds
+*.blend
+*.blend1
+
+# Has this computer's paths in it
+*.desktop
+
+# Leftovers
+/_to_delete/
+*.log
