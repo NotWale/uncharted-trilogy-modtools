@@ -3,9 +3,11 @@
 import hashlib
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 
@@ -696,10 +698,10 @@ class PickModel(QDialog):
 class SwapDialog(QDialog):
     """Which characters get replaced by the one on the stage."""
 
-    def __init__(self, window, title, rows, taken):
+    def __init__(self, window, title, rows, taken, pictures, notes=(), picked=()):
         super().__init__(window)
         self.setWindowTitle('Use instead of…')
-        self.resize(480, 700)
+        self.resize(520, 780)
         self.taken, self.picked, self.edited = {n.casefold() for n in taken}, {}, False
         box = QVBoxLayout(self)
         box.setSpacing(10)
@@ -717,6 +719,47 @@ class SwapDialog(QDialog):
         box.addWidget(self.view, 1)
         self.list = QLabel(wordWrap=True)
         box.addWidget(self.list)
+        if notes:
+            area = QScrollArea(widgetResizable=True)
+            text = QLabel('\n'.join(n.lstrip('! ') for n in notes), objectName='small', wordWrap=True)
+            text.setAlignment(Qt.AlignmentFlag.AlignTop)
+            area.setWidget(text)
+            area.setFixedHeight(min(20 * sum(1 + len(n) // 72 for n in notes) + 8, 92))
+            area.setStyleSheet('QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }')
+            area.setFrameShape(QFrame.Shape.NoFrame)
+            box.addWidget(area)
+        self.images = {}                           # {(colour texture, 'color' or 'normal'): file}
+        if pictures:
+            box.addWidget(QLabel('Your own pictures (optional)'))
+            holder, area = QWidget(), QScrollArea(widgetResizable=True)
+            grid = QGridLayout(holder)
+            grid.setContentsMargins(0, 0, 8, 0)
+            grid.setColumnStretch(0, 1)
+            for k, (name, (parts, from_file)) in enumerate(pictures.items()):
+                label = QLabel(name.removesuffix('-color'), toolTip='Shown by: ' + ', '.join(parts))
+                grid.addWidget(label, k, 0)
+                buttons = []
+                for column, (kind, text) in enumerate((('color', 'Picture…'), ('normal', 'Normal map…')), 1):
+                    if kind == 'color' and from_file:
+                        text = 'From your file'
+                    b = QPushButton(text)
+                    b.clicked.connect(lambda _=False, n=name, x=kind, w=b: self.pick_image(n, x, w))
+                    grid.addWidget(b, k, column)
+                    buttons.append((b, text))
+                clear = QPushButton('×', toolTip='Back to the picture from before')
+                clear.setFixedWidth(34)
+                clear.clicked.connect(lambda _=False, n=name, w=buttons: self.clear_images(n, w))
+                grid.addWidget(clear, k, 3)
+            area.setWidget(holder)
+            area.setFixedHeight(min(44 * len(pictures) + 6, 142))
+            area.setFrameShape(QFrame.Shape.NoFrame)
+            area.setStyleSheet('QScrollArea { background: transparent; }')
+            holder.setObjectName('holder')
+            holder.setStyleSheet('#holder { background: transparent; }')
+            box.addWidget(area)
+            self.plain = QCheckBox('New model: leave out the old bumps and shine')
+            self.plain.setVisible(False)
+            box.addWidget(self.plain)
         line = QHBoxLayout()
         line.addWidget(QLabel('Name of the mod'))
         self.name = QLineEdit(maxLength=60)
@@ -733,8 +776,44 @@ class SwapDialog(QDialog):
         b.rejected.connect(self.reject)
         box.addWidget(b)
         self.source = lib.valid_name(title.replace(',', '').replace(' ', '-').lower())
+        for k in range(self.entries.rowCount()):
+            i = self.entries.index(k)
+            if i.data(NAME) in picked:
+                self.view.selectionModel().select(i, QItemSelectionModel.SelectionFlag.Select)
+                self.picked[i.data(NAME)] = i.data(Qt.ItemDataRole.DisplayRole) or i.data(NAME)
         search.setFocus()
         self.check()
+
+    def clear_images(self, name, buttons):
+        for button, text in buttons:
+            button.setText(text)
+            button.setToolTip('')
+        self.images = {k: v for k, v in self.images.items() if k[0] != name}
+        self.plain.setVisible(bool(self.images))
+
+    def pick_image(self, name, kind, button):
+        """An image for the parts with this colour texture."""
+        settings = self.parent().settings
+        path, _ = QFileDialog.getOpenFileName(self, f'{"Picture" if kind == "color" else "Normal map"} for {name}', settings['last_open'],
+                                              'Images (*.png *.jpg *.jpeg *.tga *.bmp)')
+        if not path:
+            return
+        self.images[name, kind] = path
+        settings['last_open'] = os.path.dirname(path)
+        settings.save()
+        shown = os.path.basename(path)
+        button.setText(shown if len(shown) < 20 else shown[:9] + '…' + shown[-9:])
+        button.setToolTip(path)
+        self.plain.setVisible(True)
+
+    def image_options(self):
+        out = []
+        for (name, kind), path in self.images.items():
+            out += ['--picture' if kind == 'color' else '--normal', f'{name}={path}']
+        if self.images and self.plain.isChecked():
+            for name in dict.fromkeys(n for n, _ in self.images):
+                out += ['--plain', name]
+        return out
 
     def click(self, index):
         name = index.data(NAME)
@@ -1583,12 +1662,21 @@ class Window(QMainWindow):
         first = self.character['title'].split(',')[0]
         rows = [r for r in self.rows_of('characters') if r[1] in people]
         rows.sort(key=lambda r: people[r[1]]['title'].split(',')[0] != first)       # (other outfits of the same person on top)
-        d = SwapDialog(self, self.character['title'], rows, [m.name for m in self.mods])
+        pak, more = self.command_parts(parts)
+        only = {}
+        for flag, value in zip(more, more[1:]):
+            if flag == '--piece':
+                base, _, piece = value.partition(':')
+                only.setdefault(base, set()).add(piece)
+        try:
+            pictures = lib.ucmt.part_pictures(lib.ucmt.character_parts([pak] + [v for f, v in zip(more, more[1:]) if f == '--with'], only)[0])
+        except (ValueError, OSError):
+            pictures = {}
+        d = SwapDialog(self, self.character['title'], rows, [m.name for m in self.mods], pictures)
         if not d.exec():
             return
         name = d.name.text().strip()
-        pak, more = self.command_parts(parts)
-        self.make(name, [self.swap_command(name, ['--pak', pak, *more], people[n]) for n in d.picked], f'Making “{name}”')
+        self.make(name, [self.swap_command(name, ['--pak', pak, *more, *d.image_options()], people[n]) for n in d.picked], f'Making “{name}”')
 
     def save_texture(self, kind):
         item, name = self.item, self.current[1]
@@ -1725,7 +1813,7 @@ class Window(QMainWindow):
             self.settings.save()
             self.swap_file(path)
 
-    def swap_file(self, path):
+    def swap_file(self, path, me=''):
         """A mod in which characters look like the parts in a .glb, which may come from several characters of the game."""
         try:
             names, _ = lib.glb_objects(path)
@@ -1733,7 +1821,7 @@ class Window(QMainWindow):
             QMessageBox.warning(self, TITLE, str(e))
             return
         models = self.index['models']
-        paks = list(dict.fromkeys(b[0] for b in (n.split('.') for n in names) if len(b) >= 3 and b[2].isdigit() and b[0] in models))
+        paks = list(dict.fromkeys(n.split('.')[0] for n in names if n.split('.')[0] in models))
         if not paks:
             QMessageBox.warning(self, TITLE, f'No object in this file belongs to a character of {lib.GAMES[self.settings["game"]][0]}.\n\n'
                                 'Keep the names of the objects (like elena.leather.3). For a character from somewhere else, fit it with '
@@ -1743,10 +1831,21 @@ class Window(QMainWindow):
         # (whose parts are in the file, on top)
         rows = sorted((r for r in self.rows_of('characters') if r[1] in people),
                       key=lambda r: not {p[0] for p in lib.chosen_parts(people[r[1]], [])} & set(paks))
-        d = SwapDialog(self, os.path.splitext(os.path.basename(path))[0], rows, [m.name for m in self.mods])
+        try:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            pictures, notes = lib.glb_content(path, os.path.dirname(self.library.path(models[paks[0]]['path'])))
+        except (ValueError, KeyError, OSError) as e:
+            QMessageBox.warning(self, TITLE, f'This file could not be read: {e}')
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not pictures:
+            QMessageBox.warning(self, TITLE, 'Nothing in this file can be used.\n\n' + '\n'.join(notes))
+            return
+        d = SwapDialog(self, os.path.splitext(os.path.basename(path))[0], rows, [m.name for m in self.mods], pictures, notes, [me])
         if d.exec():
             name = d.name.text().strip()
-            self.make(name, [self.swap_command(name, ['--model', path], people[n]) for n in d.picked], f'Making “{name}”')
+            self.make(name, [self.swap_command(name, ['--model', path, *d.image_options()], people[n]) for n in d.picked], f'Making “{name}”')
 
     def swap_command(self, name, source, character):
         to, others = self.command_parts(lib.chosen_parts(character, []))
@@ -1769,8 +1868,8 @@ class Window(QMainWindow):
         have = {}
         for n in names:
             bits = n.split('.')
-            if len(bits) >= 3 and bits[2].isdigit() and bits[0] in self.index['models']:
-                have.setdefault(bits[0], set()).add(int(bits[2]))
+            if bits[0] in self.index['models']:
+                have.setdefault(bits[0], set()).update([int(bits[2])] if len(bits) >= 3 and re.fullmatch(r'0|[1-9]\d*', bits[2]) else [])
         if not have:
             QMessageBox.warning(self, TITLE, f'No object in this file belongs to a model of {lib.GAMES[self.settings["game"]][0]}.\n\n'
                                 'Start from a model saved with “Save as .glb”, and keep the names of its objects '
@@ -1779,6 +1878,23 @@ class Window(QMainWindow):
         if self.is_mixed(have, doc):
             self.swap_file(path)
             return
+        # New materials and renamed parts need the other way: the character is put together anew, over itself
+        changed, painted = False, {}
+        try:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            changed, painted = lib.glb_changes(path, os.path.dirname(self.library.path(self.index['models'][next(iter(have))]['path'])))
+        except (ValueError, KeyError, OSError, IndexError):
+            pass                       # (an object without a skeleton: the simple way tells what it cannot use)
+        finally:
+            QApplication.restoreOverrideCursor()
+        fitted = any(m.get('name', '').startswith('new_character') for m in doc.get('materials', []))
+        if changed and not fitted:
+            people = [c for c in self.index['characters'] if c.get('human') and set(have) <= {p[0] for p in lib.chosen_parts(c, [])}]
+            if people:
+                now = self.current[1] if self.current else ''
+                self.swap_file(path, now if now in [c['id'] for c in people] else
+                               min(people, key=lambda c: len(lib.chosen_parts(c, [])))['id'])
+                return
         # What the file was saved from: the parts on the stage if they fit, else whole models.
         parts = self.shown_parts() if self.current and self.character else []
         if not have.keys() & {p[0] for p in parts}:
@@ -1797,6 +1913,8 @@ class Window(QMainWindow):
         d = ImportDialog(self, f'{os.path.basename(path)}  →  {", ".join(packs)}', [m for m in self.mods if m.editable],
                          lib.valid_name(os.path.splitext(os.path.basename(path))[0]), missing, True)
         d.offer(*lib.fitted_textures(path, doc, {e['name'] for e in self.index['textures'].values()}))
+        if painted and not fitted:
+            d.listed.setText('Painted over in your file, comes along: ' + ', '.join(n.rpartition('_')[0] for n in painted))
         if not d.exec():
             return
         def path_of(n):
@@ -1808,7 +1926,14 @@ class Window(QMainWindow):
         for n in packs:
             cmd += [x for p in scope[n] for x in ('--piece', f'{n}:{p}')]
         cmd += [x for k in d.kept() for x in ('--keep', k)]
-        self.make(d.result_name(), [cmd + [path] + d.files], f'Making “{d.result_name()}”')
+        with tempfile.TemporaryDirectory() as folder:
+            files = []
+            given = {os.path.splitext(os.path.basename(f))[0] for f in d.files}
+            for name, image in painted.items() if not fitted else ():
+                if name.rpartition('_')[0] not in given:
+                    files.append(f'{name}={os.path.join(folder, name + ".png")}')
+                    image.save(os.path.join(folder, name + '.png'), compress_level=1)
+            self.make(d.result_name(), [cmd + [path] + d.files + files], f'Making “{d.result_name()}”')
 
     def replace_texture(self):
         item = self.item
@@ -1825,7 +1950,7 @@ class Window(QMainWindow):
             cmd = ['make-mod', os.path.join(lib.mods_dir(), d.result_name()), '--pak', self.library.path(self.index['paks'][item['paks'][0]])]
             for p in item['paks'][1:]:
                 cmd += ['--with', self.library.path(self.index['paks'][p])]
-            self.make(d.result_name(), [cmd + [f'{item["name"]}={path}']], f'Making “{d.result_name()}”')
+            self.make(d.result_name(), [cmd + [f'{item["name"]}_{item["key"].rsplit("/", 1)[-1]}={path}']], f'Making “{d.result_name()}”')
 
     def install_mod(self, path=None):
         if not path:

@@ -682,6 +682,23 @@ def glb_objects(path):
     return [n.get('name', '') for n in doc.get('nodes', []) if 'mesh' in n], doc
 
 
+def glb_content(path, folder):
+    """({colour texture: (names of the parts that show it, whether its picture comes from the file)}, notes) of a .glb with
+    parts of game characters."""
+    parts, notes = ucmt.read_glb_parts(path, folder)
+    return ucmt.part_pictures(parts), notes
+
+
+def glb_changes(path, folder):
+    """What the simple import cannot do with a .glb: (new materials or objects with other names in it, {game texture: image}
+    painted over)."""
+    names = glb_objects(path)[0]
+    parts, _ = ucmt.read_glb_parts(path, folder)
+    exact = {f'{p.base}.{p.m.short.replace(":default", "").replace(":", "-")}.{p.m.index}' for p in parts}
+    bones = {p.name.split(' (')[0] for p in parts}
+    return any(p.label for p in parts) or bool(bones & set(names) - exact), ucmt.changed_textures(path, folder)
+
+
 def log_problems(port_dir, since):
     """What the last game run said about mods: (files changed, [problems]) or None when there is no new log."""
     path = os.path.join(port_dir, 'user', 'last_run.log')

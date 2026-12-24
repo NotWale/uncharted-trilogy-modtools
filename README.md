@@ -206,10 +206,29 @@ other's skeleton first. `blender/fit_character.py` does that as well.
 1. In the app, save both as .glb (*Elena* and *Elena, Divesuit*). In Blender, new file, delete everything, import both.
 2. Click one mesh of the character that should move (the suit). Scripting tab > Open > blender/fit_character.py > Run.
    All its parts stand on the other skeleton then, each still an object of its own.
-3. Delete what you do not want of either one. Keep the names of the objects.
+3. Delete what you do not want of either one. Keep the names of the objects (endings like `.001` do not matter).
 4. Adjust the rest. A belt made for thinner clothes is hidden inside thicker ones: Tab, A, then S to make it wider.
 5. Export > glTF 2.0: format glTF Binary, Data > Mesh > Attributes ticked.
 6. In the app: **File > Use a .glb instead of…**, and click every outfit to replace. Textures come along by themselves.
+
+To give a part your own picture, choose it under **Your own pictures** in that window: the app puts it into the right place of
+the finished texture, for every outfit you picked. A part takes one picture (and one normal map, green down). When the shape is
+new too, tick **New model**, or the old texture's bumps and shine stay on it. **Use instead of…** has the same list.
+
+New parts and pictures come from the .glb by themselves: a mesh with a material of its own keeps that material's picture, and a
+game texture you painted over in Blender (Image > Pack, or saved) is used too. **Import edited .glb** does the same for one
+character. New parts need bone weights. When a new part is too dense for the game's file, the app simplifies it.
+
+### A model without bones
+
+It needs no skeleton of its own, only the weights of the part it replaces:
+
+1. In Blender, put it over the old part in the same pose, then Ctrl+A > All Transforms.
+2. Add the modifier Data Transfer to it. Source: the old part. Vertex Data > Vertex Groups, Nearest Face Interpolated.
+   Generate Data Layers, then apply it.
+3. Name its UV map `UVMap`, and press + once for `UVMap.001`.
+4. Click the old part, Tab, A, X > Vertices, Tab. Click the new model, Ctrl+click the empty part last, Ctrl+J. Its own
+   material and picture stay.
 
 Not yet: new materials or objects, animations, cube maps. Uncharted 3 is tested in the game,
 Uncharted 1 only as far as the finished .ucmod.

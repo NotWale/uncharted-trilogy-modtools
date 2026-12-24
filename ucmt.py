@@ -507,9 +507,15 @@ def cmd_make_mod(args):
         stem = os.path.splitext(os.path.basename(img))[0]
         if '=' in img and not os.path.exists(img):         # <game texture>=<any file>
             stem, img = img.split('=', 1)
-        if stem not in texs:
+        name, _, number = stem.rpartition('_')             # (<name>_<hash>: one of several textures with that name)
+        exact = next((k for k in texs.get(name, {}) if k.rsplit('/', 1)[-1] == number), None)
+        if exact:
+            t, rels = texs[name][exact]
+            stem = stem if len(texs[name]) > 1 else name
+        elif stem in texs:
+            t, rels = next(iter(texs[stem].values()))
+        else:
             sys.exit(f'{img}: no texture named {stem} in {base} or its variants (names as export-tex writes them)')
-        t, rels = next(iter(texs[stem].values()))
         dest = os.path.join('textures', stem + os.path.splitext(img)[1].lower())
         if encoder(t.fmt) in (encode_bc3, encode_bgra) and not has_alpha(img):
             dest = os.path.splitext(dest)[0] + '.png'
@@ -2111,6 +2117,9 @@ def add_model_to_mod(model, args, manifest, objects=None):
         manifest['meshes'] = [e for e in manifest.get('meshes', []) if e['paks'][0] != rels[0]]
         manifest['meshes'].append({'data': dest, 'paks': rels, 'vertices': [m.vertices for m in meshes], 'far': far})
         entries += 1
+    if not entries and len(getattr(args, 'images', [])) > 1:
+        print('  The shape is the game\'s own; only the textures are new')
+        return
     if not entries:
         sys.exit(f'{os.path.basename(model)}: nothing in it differs from the game model it was saved from ({", ".join(sorted(os.path.splitext(os.path.basename(p))[0] for p in groups))}).\n'
                  'To show this character instead of another one, choose it in the app and click “Use instead of…”.\nFor an edited file: '
@@ -2288,6 +2297,7 @@ class Part:
     def __init__(self, m, base, material, textures, skeleton):
         np, _ = _np()
         self.m, self.base, self.material, self.skeleton = m, base, material, skeleton
+        self.own, self.label = {}, ''  # pictures from a .glb instead of the game's; the name of a material that is not the game's
         self.slots = {}                # kind -> Texture (the first slot of a kind)
         for slot, path in material['textures']:
             t = textures.get(path[:-4] if path.endswith('.ndb') else path)
@@ -2347,7 +2357,7 @@ def character_parts(paths, only, level=0):
 class EditedMesh:
     """An object of a .glb in the shape of a Submesh. m: the game's mesh whose material it has."""
 
-    def __init__(self, m, obj, pick):
+    def __init__(self, m, obj, pick, uv=0, new=False):
         np, _ = _np()
         tris = obj['tris'][pick[obj['tris'][:, 0]]]
         use, tris = np.unique(tris, return_inverse=True)
@@ -2356,10 +2366,11 @@ class EditedMesh:
         self.material, self.short, self.index, self.piece = m.material, m.short, m.index, m.piece
         N = obj['NORMAL'][use].astype(np.float64)
         self.streams = {SEM_POS: obj['POSITION'][use], SEM_NORMAL: N / np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-9)}
-        if 'TEXCOORD_0' in obj:
-            self.streams[SEM_UV] = obj['TEXCOORD_0'][use, :2]
+        first = obj.get(f'TEXCOORD_{uv}', obj.get('TEXCOORD_0'))
+        if first is not None:
+            self.streams[SEM_UV] = first[use, :2]
             if SEM_UV in m.streams and SEM_UV2 in m.streams:
-                self.streams[SEM_UV2] = obj.get('TEXCOORD_1', obj['TEXCOORD_0'])[use, :2]
+                self.streams[SEM_UV2] = (first if new else obj.get('TEXCOORD_1', first))[use, :2]
         J, W = [], []
         for k in sorted(k for k in obj if k.startswith('JOINTS_')):
             w = obj['WEIGHTS_' + k[7:]][use]
@@ -2372,59 +2383,251 @@ class EditedMesh:
         self.skin = on.sum(1), J[on], W[on]
 
 
-def glb_parts(model, folder, level=0):
-    """[Part] of a .glb with objects of one or more characters of the game (<pak>.<material>.<number>, as export-mesh names them).
-    Each may stand on its own character's skeleton or on another one's (fit_character.py).
-    level: 1, 2, ... = parts that were not changed in Blender in their versions for further away. Also: whether there are simpler ones."""
-    np, _ = _np()
-    rigs, out, paks, skipped, far = glb_rigs(model), [], {}, [], []
+class GlbLooks:
+    """The materials of a .glb: which picture each has, on which UV map."""
 
-    def load(base):
-        if base not in paks:
-            path = os.path.join(folder, base + '.pak')
-            paks[base] = None
-            if os.path.isfile(path):
-                pak, textures = Pak(path), {}
-                for p, o, _ in pak.items_of('VRAM_DESC'):
-                    t = Texture(pak, p, o)
-                    textures[t.key] = t
-                paks[base] = read_submeshes(pak), read_materials(pak), textures
-        return paks[base]
-    objects = read_glb(model)
-    for name in objects:
-        load(name.split('.')[0])
-    clean = lambda m: re.sub(r'\.\d{3}$', '', m)
-    for name, obj in objects.items():
-        bits = name.split('.')
-        have = load(bits[0])
-        number = int(bits[2]) if have and len(bits) >= 3 and bits[2].isdigit() and int(bits[2]) < len(have[0]) else None
-        if 'skin' not in obj or not any(k.startswith('JOINTS_') for k in obj) or not len(obj['tris']):
-            skipped.append(f'{name} (no skeleton)')
+    def __init__(self, path):
+        with open(path, 'rb') as f:
+            data = f.read()
+        n = u32(data, 12)
+        self.doc, self.blob, self.names = json.loads(data[20:20 + n]), data[28 + n:], {}
+        for m in self.doc.get('materials', []):
+            self.names.setdefault(m.get('name', '?'), m)
+
+    def image(self, ref):
+        _, Image = _np()
+        tex = self.doc['textures'][ref['index']]
+        source = tex.get('source', next((e['source'] for e in tex.get('extensions', {}).values() if 'source' in e), None))
+        im = self.doc['images'][source] if source is not None else {}
+        if 'bufferView' not in im:
+            return None
+        v = self.doc['bufferViews'][im['bufferView']]
+        start = v.get('byteOffset', 0)
+        try:
+            out = Image.open(io.BytesIO(self.blob[start:start + v['byteLength']]))
+            out.load()
+        except OSError:
+            return None
+        return out.convert('RGBA' if 'A' in out.getbands() or 'transparency' in out.info else 'RGB')
+
+    def color(self, name):
+        """(image or None, the factor it is multiplied with, number of the UV map)"""
+        m = self.names.get(name, {})
+        p = m.get('pbrMetallicRoughness', {})
+        ref = p.get('baseColorTexture')
+        return self.image(ref) if ref else None, p.get('baseColorFactor', [1, 1, 1, 1])[:3], uv_number(ref)
+
+    def normal(self, name):
+        """Turned to the game's way (green down)."""
+        _, Image = _np()
+        ref = self.names.get(name, {}).get('normalTexture')
+        im = self.image(ref) if ref else None
+        if im is None:
+            return None
+        r, g, b = im.convert('RGB').split()
+        return Image.merge('RGB', (r, g.point(lambda v: 255 - v), b))
+
+
+def uv_number(ref):
+    return ((ref or {}).get('extensions', {}).get('KHR_texture_transform', {}).get('texCoord', (ref or {}).get('texCoord', 0)))
+
+
+def differs(im, game):
+    """True when a picture from a .glb is not the game's any more (Blender may have saved it anew or smaller)."""
+    np, Image = _np()
+    if im.size != game.size:
+        game = game.resize(im.size)
+    d = np.abs(np.asarray(im, np.int16) - np.asarray(game, np.int16))
+    d = d.max(2) if d.ndim == 3 else d
+    return bool(d.mean() > 2 or (d > 40).mean() > 1e-4)
+
+
+def own_pictures(looks, name, part, streams):
+    """{'color', 'normal', 'alpha': image} of a game material whose pictures were changed in Blender."""
+    _, Image = _np()
+    out = {}
+
+    def game(kind, size):
+        t = part.slots[kind]
+        return texture_image(streams.find(t)[0] or t, max(size)).convert('RGB')
+    im = looks.color(name)[0]
+    if im is not None and 'color' in part.slots and differs(im.convert('RGB'), game('color', im.size)):
+        out['color'] = im.convert('RGB')
+    if im is not None and 'alpha' in part.slots and 'A' in im.getbands():
+        a = im.getchannel('A')
+        if differs(a, game('alpha', im.size).getchannel('G')):
+            out['alpha'] = Image.merge('RGB', (a, a, a))
+    im = looks.normal(name)
+    if im is not None and 'normal' in part.slots and differs(im, game('normal', im.size)):
+        out['normal'] = im
+    return out
+
+
+def tinted(im, factor):
+    """A picture times the colour of its material (glTF multiplies them in linear light); no picture: only the colour."""
+    np, Image = _np()
+    factor = np.clip(np.array(factor, np.float32), 0, 1)
+    to_srgb = lambda a: np.where(a <= 0.0031308, a * 12.92, 1.055 * np.maximum(a, 1e-9) ** (1 / 2.4) - 0.055)
+    if im is None:
+        return Image.new('RGB', (16, 16), tuple(int(v * 255 + 0.5) for v in to_srgb(factor)))
+    if (factor > 0.995).all():
+        return im.convert('RGB')
+    a = np.arange(256) / 255
+    lin = np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4)
+    table = np.stack([to_srgb(lin * f) for f in factor])
+    return im.convert('RGB').point([int(v * 255 + 0.5) for v in table.ravel()])
+
+
+def simplified(mesh, share):
+    """An EditedMesh with about this share of its triangles. Edges are drawn together one after the other, those first whose
+    loss is seen least; what is left are vertices of the mesh as they were. Seams of the UV map and open edges stay whole."""
+    import copy
+    import heapq
+    np, _ = _np()
+    P = mesh.streams[SEM_POS].astype(np.float64)
+    _, at = np.unique(np.round(P * 20000).astype(np.int64), axis=0, return_inverse=True)      # (one place, several UVs)
+    at = at.reshape(-1).tolist()
+    count = max(at) + 1
+    pos = np.zeros((count, 3))
+    pos[at] = P
+    faces = [tuple(t) for t in mesh.tris.reshape(-1, 3).tolist() if len({at[t[0]], at[t[1]], at[t[2]]}) == 3]
+    goal = max(int(len(mesh.tris) / 3 * share), 200)
+    around = [set() for _ in range(count)]         # place -> faces there
+    for f, t in enumerate(faces):
+        for v in t:
+            around[at[v]].add(f)
+    T = np.array(faces)
+    A = np.array(at)[T]
+    normal = np.cross(pos[A[:, 1]] - pos[A[:, 0]], pos[A[:, 2]] - pos[A[:, 0]])
+    size = np.linalg.norm(normal, axis=1, keepdims=True)
+    normal = normal / np.maximum(size, 1e-12)
+    planes = np.concatenate([normal, -(normal * pos[A[:, 0]]).sum(1, keepdims=True)], 1)
+    Q = np.zeros((count, 4, 4))
+    outer = np.einsum('ni,nj->nij', planes, planes) * size[:, :, None]
+    for k in range(3):
+        np.add.at(Q, A[:, k], outer)
+    # Edges with one face, or with another UV on the other side: a wall along them keeps their shape
+    edges = {}
+    for f, t in enumerate(faces):
+        for a, b in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
+            edges.setdefault((min(at[a], at[b]), max(at[a], at[b])), []).append((f, frozenset((a, b))))
+    for (a, b), of in edges.items():
+        if len(of) != 2 or of[0][1] != of[1][1]:
+            for f, _ in of:
+                along = pos[b] - pos[a]
+                wall = np.cross(along, normal[f])
+                n = np.linalg.norm(wall)
+                if n > 1e-12:
+                    wall = np.append(wall / n, -(wall / n) @ pos[a])
+                    q = np.outer(wall, wall) * (along @ along) * 4
+                    Q[a] += q
+                    Q[b] += q
+    where = [tuple(p) for p in pos.tolist()]
+    Q = [q.tolist() for q in Q]
+    version, heap, alive = [0] * count, [], len(faces)
+    gone = [False] * len(faces)
+
+    def cost(a, b):                    # of moving place a to b
+        x, y, z = where[b]
+        v, qa, qb = (x, y, z, 1.0), Q[a], Q[b]
+        return sum((qa[i][j] + qb[i][j]) * v[i] * v[j] for i in range(4) for j in range(4)) + \
+            1e-9 * sum((p - q) ** 2 for p, q in zip(where[a], where[b]))
+
+    def push(a):
+        near = {at[v] for f in around[a] for v in faces[f]} - {a}
+        for b in near:
+            heapq.heappush(heap, (cost(a, b), a, b, version[a], version[b]))
+            heapq.heappush(heap, (cost(b, a), b, a, version[b], version[a]))
+    for a in range(count):
+        near = {at[v] for f in around[a] for v in faces[f]} - {a}
+        for b in near:
+            heap.append((cost(a, b), a, b, 0, 0))
+    heapq.heapify(heap)
+
+    def cross(p, q, r):
+        ux, uy, uz, vx, vy, vz = q[0] - p[0], q[1] - p[1], q[2] - p[2], r[0] - p[0], r[1] - p[1], r[2] - p[2]
+        return uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+    while heap and alive > goal:
+        _, a, b, va, vb = heapq.heappop(heap)
+        if version[a] != va or version[b] != vb:
             continue
-        looks = sorted(set(obj['made_of'].tolist()))
-        for look in looks:             # (parts joined in Blender: each keeps the material it came with)
-            home = (bits[0], have[0][number]) if number is not None else None
-            if home is None or len(looks) > 1:
-                order = ([bits[0]] if have else []) + [b for b in paks if b != bits[0] and paks[b]]
-                home = next(((b, m) for b in order for m in paks[b][0] if m.short.replace(':default', '') == clean(look) and not m.far),
-                            home if home and len(looks) == 1 else None)
-            if home is None:
-                skipped.append(f'{name} (material {look})')
+        # every UV that a has must reach b along an edge
+        to, both = {}, []
+        for f in around[a]:
+            here = [v for v in faces[f] if at[v] == a][0]
+            there = [v for v in faces[f] if at[v] == b]
+            if there:
+                both.append(f)
+                if to.setdefault(here, there[0]) != there[0]:
+                    to = None
+                    break
+        if not both or to is None or any(v not in to for f in around[a] for v in faces[f] if at[v] == a):
+            continue
+        ring = {at[v] for f in around[a] for v in faces[f]} & {at[v] for f in around[b] for v in faces[f]}
+        if len(ring - {a, b}) != len(both):        # (would fold the surface onto itself)
+            continue
+        bad = False
+        for f in around[a]:
+            if f in both:
                 continue
-            base, m = home
-            if m.far and any(not x.far and x.short == m.short for x in paks[base][0]):
-                far.append(name)
-                continue
-            part = Part(EditedMesh(m, obj, obj['made_of'] == look), base, paks[base][1].get(m.material, {'textures': [], 'params': {}}),
-                        paks[base][2], None)
-            part.first, part.offset, part.rig = 0, np.zeros(3), rigs[obj['skin']]
-            out.append(part)
-    if far:
-        print(f'  ! {len(far)} objects are simpler versions for further away, left out: {", ".join(far[:4])}{" ..." if len(far) > 4 else ""}')
-    if skipped:
-        print('  ! Not from a character of this game, left out: ' + ', '.join(skipped))
+            old = [where[at[v]] for v in faces[f]]
+            new = [where[b] if at[v] == a else where[at[v]] for v in faces[f]]
+            n, m = cross(*old), cross(*new)
+            dot = n[0] * m[0] + n[1] * m[1] + n[2] * m[2]
+            if dot <= 0.2 * ((n[0] ** 2 + n[1] ** 2 + n[2] ** 2) * (m[0] ** 2 + m[1] ** 2 + m[2] ** 2)) ** 0.5:
+                bad = True
+                break
+        if bad:
+            continue
+        for f in both:
+            gone[f] = True
+            alive -= 1
+            for v in faces[f]:
+                around[at[v]].discard(f)
+        for f in list(around[a]):
+            faces[f] = tuple(to.get(v, v) for v in faces[f])
+            around[b].add(f)
+        around[a] = set()
+        Q[b] = [[p + q for p, q in zip(r, s)] for r, s in zip(Q[a], Q[b])]
+        version[a] += 1
+        version[b] += 1
+        push(b)
+    left = np.array([t for f, t in enumerate(faces) if not gone[f]], np.int64)
+    use, tris = np.unique(left, return_inverse=True)
+    out = copy.copy(mesh)
+    out.tris, out.vertices, out.indices = tris.reshape(-1).astype(np.int64), len(use), left.size
+    out.streams = {k: v[use] for k, v in mesh.streams.items()}
+    counts, J, W = mesh.skin
+    starts = np.cumsum(counts) - counts
+    pick = np.concatenate([np.arange(starts[v], starts[v] + counts[v]) for v in use])
+    out.skin = counts[use], J[pick], W[pick]
+    return out
+
+
+def lighter(part, share):
+    import copy
+    out = copy.copy(part)
+    out.m = simplified(part.m, share)
+    return out
+
+
+_GLB_PARTS = {}                        # (the pictures are compared once, not for every outfit and level)
+
+
+def glb_parts(model, folder, level=0):
+    """[Part] of a .glb with objects of one or more characters of the game (<pak>.<material>.<number>, as export-mesh names them)
+    and new ones joined in or added. Each may stand on its own character's skeleton or on another one's (fit_character.py).
+    New materials keep their picture from the file, and so do the game's own where it was painted over.
+    level: 1, 2, ... = parts that were not changed in Blender in their versions for further away.
+    Also: whether there are simpler ones, and what to tell the user."""
+    np, _ = _np()
+    key = os.path.abspath(model), folder, os.path.getmtime(model)
+    if key not in _GLB_PARTS:
+        _GLB_PARTS.clear()
+        _GLB_PARTS[key] = read_glb_parts(model, folder)
+    out, notes = list(_GLB_PARTS[key][0]), _GLB_PARTS[key][1]
     if not out:
-        sys.exit(f'{os.path.basename(model)}: no part of a character of this game in it (objects must keep their names)')
+        sys.exit(f'{os.path.basename(model)}: no part of a character of this game in it.\n' + '\n'.join(notes))
     simpler = False
     for base in dict.fromkeys(p.base for p in out):
         path = os.path.join(folder, base + '.pak')
@@ -2434,7 +2637,7 @@ def glb_parts(model, folder, level=0):
         less, less_rig, more = character_parts([path], {}, level)
         ways = {}
         for k, p in enumerate(out):
-            twin = next((q for q in near if p.base == base and q.m.index == p.m.index), None)
+            twin = next((q for q in near if p.base == base and not p.own and not p.label and q.m.index == p.m.index), None)
             low = [q for q in less if twin and q.m.short == twin.m.short]
             if len(low) != 1 or sum(q.m.short == twin.m.short for q in near) != 1:
                 continue
@@ -2450,7 +2653,113 @@ def glb_parts(model, folder, level=0):
             if level:
                 out[k] = low[0]
                 out[k].rig = less_rig
-    return out, simpler
+    return out, simpler, notes
+
+
+def object_name(name, meshes_of):
+    """(model, material, number or None) of an object's name. Blender's own endings (.001) and lost numbers are fine."""
+    bits = name.split('.')
+    while len(bits) > 1 and re.fullmatch(r'0\d\d', bits[-1]) or len(bits) > 3 and re.fullmatch(r'\d{3}', bits[-1]):
+        bits.pop()
+    meshes = meshes_of(bits[0]) or []
+    number = int(bits[2]) if len(bits) > 2 and bits[2].isdigit() and int(bits[2]) < len(meshes) else None
+    return bits[0] if meshes else '', bits[1] if len(bits) > 1 else '', number
+
+
+def read_glb_parts(model, folder):
+    np, _ = _np()
+    rigs, looks, paks, notes = glb_rigs(model), GlbLooks(model), {}, []
+    plain = lambda m: m.short.replace(':default', '').replace(':', '-')
+    clean = lambda m: re.sub(r'\.\d{3}$', '', m).replace(':default', '').replace(':', '-')
+
+    def load(base):
+        if base not in paks:
+            path = os.path.join(folder, base + '.pak')
+            paks[base] = None
+            if base and os.path.isfile(path):
+                pak, textures = Pak(path), {}
+                for p, o, _ in pak.items_of('VRAM_DESC'):
+                    t = Texture(pak, p, o)
+                    textures[t.key] = t
+                paks[base] = [m for m in read_submeshes(pak)], read_materials(pak), textures
+        return paks[base]
+    objects, found, boneless = read_glb(model), [], []
+    named = {name: object_name(name, lambda b: (load(b) or [None])[0]) for name in objects}
+    bases = [b for b in dict.fromkeys(b for b, _, _ in named.values()) if b]
+    if not bases:
+        return [], ['No object is named like a part of a character (elena.leather.3).']
+    main = max(bases, key=lambda b: sum(n[0] == b for n in named.values()))
+
+    def near(base, material):
+        return next((m for m in paks[base][0] if not m.far and m.skin and plain(m) == material), None)
+    for name, obj in objects.items():
+        base, material, number = named[name]
+        if 'skin' not in obj or not any(k.startswith('JOINTS_') for k in obj) or not len(obj['tris']):
+            if not name.startswith('Icosphere') and len(obj['tris']):      # (what Blender draws bones with)
+                boneless.append(name)
+            continue
+        exact = paks[base][0][number] if base and number is not None else None
+        place = exact or base and near(base, material) or None
+        parts = sorted(set(obj['made_of'].tolist()))
+        for look in parts:             # (parts joined in Blender: each keeps the material it came with)
+            home, new = None, False
+            if look == 'none' or place and clean(look) == plain(place):
+                home = base, place
+            else:
+                order = ([base] if base else []) + [b for b in bases if b != base]
+                home = next(((b, m) for b in order for m in [near(b, clean(look))] if m), None)
+            if not home or not home[1]:
+                new, home = True, (base, place) if place else (main, max((m for m in paks[main][0] if not m.far and m.skin), key=lambda m: m.vertices))
+            found.append((name, obj, look, *home, new, exact is not None))
+    # The versions for further away only count when the detailed one is not there; then the best of them
+    best = {}
+    for name, obj, look, base, m, new, exact in found:
+        if not (exact and m.far):
+            best[base, m.short] = None
+    for name, obj, look, base, m, new, exact in found:
+        if exact and m.far and best.get((base, m.short), m) is not None:
+            old = best.get((base, m.short))
+            if old is None or m.vertices > old.vertices:
+                best[base, m.short] = m
+    out, far, streams = [], [], Streams(os.path.join(folder, main + '.pak'))
+    changed, fresh = {}, {}
+    for name, obj, look, base, m, new, exact in found:
+        if exact and m.far:
+            use = best[base, m.short]
+            if use is None or use.lod != m.lod:
+                far.append(name)
+                continue
+            m = near(base, plain(m)) or m
+        image, factor, uv = looks.color(look) if new else (None, None, uv_number(
+            looks.names.get(look, {}).get('pbrMetallicRoughness', {}).get('baseColorTexture')))
+        mesh = EditedMesh(m, obj, obj['made_of'] == look, uv, new)
+        part = Part(mesh, base, {'textures': [], 'params': {}} if new else paks[base][1].get(m.material, {'textures': [], 'params': {}}),
+                    paks[base][2], None)
+        if new:
+            if look not in fresh:
+                fresh[look] = {'color': tinted(image, factor), 'normal': looks.normal(look)}
+                notes.append(f'New material {clean(look)}: ' + ('its picture comes from the file' if image is not None
+                                                               else 'it has no picture in the file, only its colour is used'))
+            part.own, part.label, part.texture = fresh[look], clean(look), 'glb:' + look
+            part.kind = next((k for k, r in MATERIAL_KINDS if re.search(r, clean(look).lower())), None) or next(
+                (k for k, r in MATERIAL_KINDS if re.search(r, m.short.lower())), 'other')
+        else:
+            if (base, look) not in changed:
+                changed[base, look] = own_pictures(looks, look, part, streams)
+                if changed[base, look]:
+                    notes.append(f'{clean(look)}: painted over in the file ({", ".join(changed[base, look])})')
+            if changed[base, look]:
+                part.own = changed[base, look]
+                part.texture += '|' + look
+        part.first, part.offset, part.rig = 0, np.zeros(3), rigs[obj['skin']]
+        part.name = name if len({n[2] for n in found if n[0] == name}) == 1 else f'{name} ({clean(look)})'
+        out.append(part)
+    if far:
+        notes.append(f'{len(far)} objects are simpler versions for further away, left out: {", ".join(far[:4])}{" ..." if len(far) > 4 else ""}')
+    if boneless:
+        notes.append('! Without bones, left out: ' + ', '.join(boneless) + '. Copy the weights of the old part first '
+                     '(README: A model without bones).')
+    return out, notes
 
 
 def body_shape(np, src, dst):
@@ -2657,6 +2966,8 @@ def by_texture(parts):
 
 
 def same_picture(a, b):
+    if a[0].own:
+        return False
     ta, tb = (next((g[0].slots[k] for k in ('color', 'alpha') if k in g[0].slots), None) for g in (a, b))
     if ta is None or tb is None:
         return False
@@ -2743,8 +3054,36 @@ def uv_span(group):
     return np.where(wide, whole, low), np.where(wide, np.clip(np.ceil(uv.max(0) - whole - 1e-3), 1, 4), span)
 
 
-def swap_images(target, sources, place, streams, gains):
-    """{Texture of the target: Pillow image} for one group of target meshes. sources: [(group, Streams)] with their tiles."""
+def picture_name(group):
+    """The name of the colour texture that a group of meshes shares."""
+    return group[0].label or next((safe_name(p.slots['color'].art_path) for p in group if 'color' in p.slots), '')
+
+
+def part_pictures(parts):
+    """{colour texture: (names of the parts that show it, whether its picture comes from a .glb)}, the biggest first."""
+    out, size = {}, {}
+    for p in parts:
+        name = picture_name([p])
+        if name:
+            label = p.m.short.replace(':default', '')
+            shown, own = out.get(name, ([], False))
+            out[name] = shown + [label] * (label not in shown), own or 'color' in p.own
+            size[name] = size.get(name, 0) + p.area
+    return {n: out[n] for n in sorted(out, key=lambda n: -size[n])}
+
+
+def changed_textures(model, folder):
+    """{<game texture>_<hash>: image} for what was painted over in a .glb."""
+    out = {}
+    for p in read_glb_parts(model, folder)[0]:
+        if not p.label:
+            out.update({safe_name(p.slots[k].art_path) + '_' + p.slots[k].key.rsplit('/', 1)[-1]: im for k, im in p.own.items() if k in p.slots})
+    return out
+
+
+def swap_images(target, sources, place, streams, gains, own):
+    """{Texture of the target: Pillow image} for one group of target meshes. sources: [(group, Streams)] with their tiles.
+    own: {(colour texture of a group, 'color' or 'normal'): image file to use instead, (.., 'plain'): True for no relief and shine}"""
     np, Image = _np()
     out = {}
     slots = {}
@@ -2758,9 +3097,19 @@ def swap_images(target, sources, place, streams, gains):
         for (group, theirs), (x, y, w, h), gain in zip(sources, place, gains):
             mine = next((p.slots[kind] for p in group if kind in p.slots), None)
             x0, y0, tw, th = round(x * W), round(y * H), max(round(w * W), 1), max(round(h * H), 1)
-            if mine is None:
+            label = picture_name(group)
+            file = own.get((label, kind))
+            if file:
+                im = Image.open(file).convert('RGBA')
+                im = Image.alpha_composite(Image.new('RGBA', im.size, NEUTRAL[kind]), im).convert('RGB') if kind == 'color' else im.convert('RGB')
+                im.thumbnail((4096, 4096), Image.LANCZOS)
+            elif kind in group[0].own and group[0].own[kind] is not None and not (kind == 'normal' and (label, 'plain') in own):
+                im = group[0].own[kind]
+                im.thumbnail((4096, 4096), Image.LANCZOS)
+            elif mine is None or (label, 'plain') in own and kind not in ('color', 'alpha'):
                 continue
-            im = texture_image(theirs.find(mine)[0] or mine, 4096).convert('RGB')
+            else:
+                im = texture_image(theirs.find(mine)[0] or mine, 4096).convert('RGB')
             if kind == 'color' and np.abs(gain - 1).max() > 0.02:
                 a = np.asarray(im).astype(np.float32) / 255
                 a = np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4) * gain.astype(np.float32)
@@ -2785,23 +3134,40 @@ def swap_images(target, sources, place, streams, gains):
 
 
 def cmd_swap(args):
-    for level in range(9):
+    # What does not fit gets simpler step by step: dense new parts first, then the game's parts by their versions for further away
+    steps = [(0, 1.0), (0, 0.7), (0, 0.5), (0, 0.35), (0, 0.25), (1, 1.0), (1, 0.5), (1, 0.25), (1, 0.18), (2, 0.25), (3, 0.25), (3, 0.15)] \
+        if args.model else [(k, 1.0) for k in range(9)]
+    done = set()
+    for k, (level, share) in enumerate(steps):
         try:
-            return swap(args, level)
+            return swap(args, level, share, done)
         except NoRoomLeft as e:
-            if e.simpler:
+            if str(e) and k + 1 < len(steps):
                 print('  ! That is too much for the file of the other character: a simpler version of the new one is used instead')
-                continue
-            sys.exit(f'{os.path.basename(args.to)}: the new character does not fit into this file, and there is no simpler version of it. '
-                     'Leave this one out.')
+            if not args.model and not e.simpler:
+                break
+    sys.exit(f'{os.path.basename(args.to)}: the new character does not fit into this file, not even in a simpler version. '
+             'Leave this one out' + (', or use the Decimate modifier in Blender.' if args.model else '.'))
 
 
-def swap(args, level):
+def swap(args, level, share, tried):
     np, _ = _np()
     folder = os.path.dirname(os.path.abspath(args.to))
     if args.model:
-        source, simpler = glb_parts(args.model, folder, level)
+        source, simpler, notes = glb_parts(args.model, folder, level)
+        for x in notes if not level else ():
+            print('  ' + ('' if x.startswith('!') else '- ') + x)
         rig = source[0].rig
+        # (only what is much denser than the game's own parts: a few thousand vertices are what a body has)
+        dense = [k for k, p in enumerate(source) if (p.label or p.own) and p.m.vertices > 2500] if share < 1 else []
+        state = tuple((p.m.index, p.m.vertices) for p in source), share if dense else 1.0
+        if state in tried:             # (nothing got simpler by this step)
+            raise NoRoomLeft('')
+        tried.add(state)
+        for k in dense:
+            before = source[k].m.vertices
+            source[k] = lighter(source[k], share)
+            print(f'  ! {source[k].name}: simplified from {before} to {source[k].m.vertices} vertices to make it fit')
     else:
         source, rig, simpler = character_parts([args.pak] + args.with_pak, chosen_pieces(args), level)
     wanted = argparse.Namespace(piece=args.to_piece)
@@ -2818,6 +3184,17 @@ def swap(args, level):
     if os.path.isfile(manifest_path):
         with open(manifest_path, encoding='utf-8') as f:
             manifest = json.load(f)
+    own = {}
+    for kind, given in (('color', args.picture), ('normal', args.normal)):
+        for x in given:
+            name, _, file = x.partition('=')
+            if not os.path.isfile(file):
+                sys.exit(f'{file or x}: no such image (written as <colour texture>=<image>)')
+            own[name, kind] = file
+    own.update({(n, 'plain'): True for n in args.plain})
+    unknown = {n for n, _ in own} - {picture_name(g) for g in by_texture(source).values()}
+    if unknown:
+        sys.exit(f'{", ".join(sorted(unknown))}: no part of the character has this colour texture')
     used = manifest.setdefault('swaps', {})                # target texture -> [[source texture, tile], ...]
     mine, theirs = by_texture(source), by_texture(target)
     ways = {}
@@ -2839,7 +3216,8 @@ def swap(args, level):
         if not inside:
             continue
         ready = t in used
-        same = len(inside) == 1 and not ready and same_picture(mine[inside[0]], group)
+        changed = any(n == picture_name(mine[s]) for s in inside for n, _ in own)
+        same = len(inside) == 1 and not ready and not changed and same_picture(mine[inside[0]], group)
         if ready:
             place = [tuple(next(p for s2, p in used[t] if s2 == s)) for s in inside]
         else:
@@ -2868,7 +3246,7 @@ def swap(args, level):
             first = max(mine[s], key=lambda p: p.area)
             gains.append(first.gain / np.maximum(homes[id(first)].gain, 1e-3))
         if not same and not ready:
-            images.update(swap_images(group, [(mine[s], streams) for s in inside], place, their_streams, gains))
+            images.update(swap_images(group, [(mine[s], streams) for s in inside], place, their_streams, gains, own))
     left = [p.name for s, t in pairs.items() if t is None for p in mine[s]]
     if left:
         print('  ! Nothing on the other character suits these, they are left out: ' + ', '.join(left))
@@ -3056,6 +3434,11 @@ def main(argv=None):
     p.add_argument('--to', required=True, metavar='PAK', help='the character that gets replaced')
     p.add_argument('--to-with', action='append', default=[], metavar='PAK', help='more models that belong to that one')
     p.add_argument('--to-piece', action='append', default=[], metavar='PAK:PIECE', help='only these pieces of them')
+    p.add_argument('--picture', action='append', default=[], metavar='TEXTURE=IMAGE', help='your own image for the parts that show '
+                   'this colour texture (wetsuit-color=my.png)')
+    p.add_argument('--normal', action='append', default=[], metavar='TEXTURE=IMAGE', help='a normal map for the same parts '
+                   '(TEXTURE is their colour texture)')
+    p.add_argument('--plain', action='append', default=[], metavar='TEXTURE', help='no relief and shine of the game for these parts')
     p.set_defaults(func=cmd_swap)
     p = sub.add_parser('pack', help='pack mods into one .ucmod file the game loads (BB_MOD_PATCHES)')
     p.add_argument('--game', required=True, help='the game folder (with eboot.bin)')
