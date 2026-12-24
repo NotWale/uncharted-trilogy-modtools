@@ -13,6 +13,10 @@ others can be added below. What it does:
   3. puts all textures and plain colours of the character into one image, moves the UVs to match, and saves the images
      under the names of the game object it will replace (the last lines printed say which one)
 Everything is one undo step (Ctrl+Z) except the saved images.
+
+With two characters of the game in the scene (both saved with the app) and one of them selected, that one is put onto the
+skeleton of the other instead: same bones, every part stays an object of its own with its material. Delete what you do not
+want of either, export both together as one .glb and give it to the app: File > Use a .glb instead of...
 """
 import math
 import os
@@ -739,8 +743,8 @@ def find_character(rigs):
     meshes = [o for o in chosen if o.type == 'MESH' and o.find_armature() not in rigs]
     if not meshes:
         if any(o.type == 'MESH' for o in chosen):
-            stop('This mesh is already on the game rig (or it is one of the game\'s own). Select the new character\'s mesh.\n'
-                 'To fit a character again, import it again first.')
+            stop('This is a character of the game, and there is no second one in the scene. To put it onto another one\'s skeleton,\n'
+                 'import that one too (saved with the app). Otherwise select the new character\'s mesh; to fit one again, import it again.')
         stop('Select the new character\'s mesh first.')
 
     def matching(o, rig):                         # vertex groups named like bones
@@ -764,12 +768,262 @@ def find_character(rigs):
     stop(f'{names}: no bone weights. Select the character\'s main mesh too (the one that moves with the skeleton).')
 
 
+# ---- a character of the game onto the skeleton of another one ----------------------------------------------------------
+TORSO = {'pelvis', 'spinea', 'spineb', 'spinec', 'spined', 'neck', 'l_clavicle', 'r_clavicle'}
+JOINTS = TORSO | {'headb'} | {f'{g}_{n}' for g in 'lr' for n in ('shoulder', 'elbow', 'wrist', 'upper_leg', 'knee', 'ankle', 'ball', *(
+    f + i for f in ('thumb', 'index', 'middle', 'ring', 'pinky') for i in 'abc'))}
+
+
+def body_shape(np, src, dst):
+    """How a body goes onto other joints and keeps its shape. src, dst: {joint: position}.
+    ({joint: 3x4 matrix} of head, arms, hands and legs, warp): what hangs on the joints of the torso takes warp(points), which
+    gives the new points and their 3x3 derivatives. The spine itself is not matched joint by joint, only hips, shoulders, neck
+    and head: every skeleton puts the joints between them somewhere else."""
+    both = [n for n in src if n in dst]
+    ends = [n for n in ('l_upper_leg', 'r_upper_leg', 'l_shoulder', 'r_shoulder', 'neck', 'headb') if n in both]
+    if len(ends) == 6:
+        front = np.cross(src['l_shoulder'] - src['r_shoulder'], src['neck'] - (src['l_upper_leg'] + src['r_upper_leg']) / 2)
+        front *= 0.1 / np.linalg.norm(front)               # (10 cm before and behind each joint: the body keeps its depth)
+        depth = -front, front
+        A = np.array([src[n] + d for n in ends for d in depth])
+        B = np.array([dst[n] + d for n in ends for d in depth])
+        k, T = len(A), np.concatenate([np.ones((len(A), 1)), A], 1)
+        S = np.block([[np.linalg.norm(A[:, None] - A[None], axis=2), T], [T.T, np.zeros((4, 4))]])
+        C = np.linalg.solve(S, np.concatenate([B - A, np.zeros((4, 3))]))
+
+        def warp(P):
+            D = P[:, None] - A[None]
+            r = np.linalg.norm(D, axis=2)
+            U = D / np.maximum(r, 1e-9)[:, :, None]
+            return (P + r @ C[:k] + C[k] + P @ C[k + 1:],
+                    np.eye(3) + np.einsum('kj,nkl->njl', C[:k], U) + C[k + 1:].T)
+    else:
+        go = dst['pelvis'] - src['pelvis'] if 'pelvis' in both else np.zeros(3)
+
+        def warp(P):
+            return P + go, np.repeat(np.eye(3)[None], len(P), 0)
+    out = {}
+
+    def pin(n, shape):
+        out[n] = np.concatenate([shape, (dst[n] - shape @ src[n])[:, None]], 1)
+
+    def limb(n, to, turn, girth=1.0):
+        """Turned (starting from `turn`) and stretched so that it ends at the next joint; (turn, stretch)."""
+        if to not in both:
+            pin(n, turn * girth)
+            return turn, girth
+        a, b = src[to] - src[n], dst[to] - dst[n]
+        la, lb = np.linalg.norm(a), np.linalg.norm(b)
+        if min(la, lb) < 1e-4:
+            pin(n, turn * girth)
+            return turn, girth
+        a, b = a / la, b / lb
+        c = turn @ a
+        v = np.cross(c, b)
+        x = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+        turn = (np.eye(3) + x + x @ x / max(1 + float(c @ b), 1e-3)) @ turn
+        long = min(max(lb / la, 0.5), 1.6)
+        pin(n, turn @ (girth * np.eye(3) + (long - girth) * np.outer(a, a)))
+        return turn, long
+    if 'headb' in both:
+        pin('headb', np.eye(3))
+    for g in ('l_', 'r_'):
+        turn = np.eye(3)
+        for n, to in (('upper_leg', 'knee'), ('knee', 'ankle')):
+            if g + n in both:
+                turn, _ = limb(g + n, g + to, turn)
+        for n in ('ankle', 'ball'):
+            if g + n in both:
+                pin(g + n, np.eye(3))
+        turn = np.eye(3)
+        for n, to in (('shoulder', 'elbow'), ('elbow', 'wrist')):
+            if g + n in both:
+                turn, _ = limb(g + n, g + to, turn)
+        w = g + 'wrist'
+        if w not in both:
+            continue
+        # The palm in one piece, as well as it fits the knuckles; then each finger from there
+        far = {n: np.linalg.norm(src[n] - src[w]) for n in both if n.startswith(g)}
+        inner = far.get(g + 'pinkya', 1) < 0.75 * far.get(g + 'ringa', 0)       # (that joint is in the palm on many hands)
+        knuckles = [n for n in (g + 'indexa', g + 'middlea', g + 'ringa', g + ('pinkyb' if inner else 'pinkya')) if n in both]
+        size = 1.0
+        if len(knuckles) > 2:
+            X, Y = np.array([src[n] - src[w] for n in knuckles]), np.array([dst[n] - dst[w] for n in knuckles])
+            U, _, V = np.linalg.svd(Y.T @ X)
+            turn = U @ np.diag([1, 1, np.sign(np.linalg.det(U @ V))]) @ V
+            size = float(min(max(np.sqrt((Y ** 2).sum() / (X ** 2).sum()), 0.75), 1.3))
+        pin(w, turn * size)
+        for f in ('thumb', 'index', 'middle', 'ring', 'pinky'):
+            t, longs = turn, []
+            for i, j in ('ab', 'bc'):
+                n = g + f + i
+                if n not in both:
+                    continue
+                if f == 'pinky' and i == 'a' and inner:
+                    out[n] = out[w]
+                    continue
+                t, long = limb(n, g + f + j, t, size)
+                longs.append(long)
+            n = g + f + 'c'
+            if n in both and longs:
+                a = src[n] - src[g + f + 'b']
+                a = a / max(np.linalg.norm(a), 1e-9)
+                pin(n, t @ (size * np.eye(3) + (sum(longs) / len(longs) - size) * np.outer(a, a)))
+    return out, warp
+
+
+def place(np, P, N, J, W, moves):
+    """Points and normals moved with their joints J (weights W). moves: (matrices, which joints take the warp of the torso,
+    what is added before that, the warp)."""
+    matrices, torso, before, warp = moves
+    M = (matrices[J] * (W * ~torso[J])[:, :, None, None]).sum(1)
+    out, L = np.einsum('nij,nj->ni', M[:, :, :3], P) + M[:, :, 3], M[:, :, :3].copy()
+    for s in np.unique(before[torso], axis=0):
+        w = (W * (torso & (before == s).all(1))[J]).sum(1)
+        on = w > 0
+        if on.any():
+            Q, D = warp(P[on] + s)
+            out[on] += w[on, None] * Q
+            L[on] += w[on, None, None] * D
+    turned = np.stack([np.cross(L[:, 1], L[:, 2]), np.cross(L[:, 2], L[:, 0]), np.cross(L[:, 0], L[:, 1])], 1)
+    normals = np.einsum('nij,nj->ni', turned, N)
+    return out, normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-9)
+
+
+def bone_moves(old, new):
+    """(what `place` needs to know, [(bone of old, the bone of new that takes over)]), in world space."""
+    bones = list(old.data.bones)
+    here = {b.name: i for i, b in enumerate(bones)}
+    names = [re.sub(r'\.\d+$', '', b.name) for b in bones]
+    src = {n: np.array(old.matrix_world @ b.head_local) for n, b in reversed(list(zip(names, bones)))}
+    dst = {b.name: np.array(new.matrix_world @ b.head_local) for b in new.data.bones}
+    first = {n: i for i, n in reversed(list(enumerate(names)))}
+    limbs, warp = body_shape(np, {n: p for n, p in src.items() if n in JOINTS}, {n: p for n, p in dst.items() if n in JOINTS})
+    # Moving hair and clothes: the game shows them where the body's joints are (headb_hair_cloth_fma: headb)
+    shifts, twin = {}, {}
+    for n in names:
+        body = next((n[:k] for k in range(len(n), 0, -1) if n[k:k + 1] == '_' and n[:k] in src), None) if 'cloth' in n else None
+        if body and body != 'root':
+            shifts.setdefault(n[len(body) + 1:], {})[body] = src[body] - src[n]
+            twin[n] = first[body]
+    shifts = {k: v.get('headb', np.median(np.array(list(v.values())), axis=0)) for k, v in shifts.items()}
+    main_joints = [n for n in JOINTS if n in src and n in dst]
+    moves, takes = [None] * len(bones), [None] * len(bones)
+
+    def solve(i):
+        if moves[i] is not None:
+            return
+        n, up = names[i], here[bones[i].parent.name] if bones[i].parent else -1
+        up = twin.get(n, up)
+        if up >= 0 and 'cloth' in n and n not in dst and names[up] == 'pelvis' and n not in twin:       # (a free joint of cloth)
+            up = first['headb' if 'hair' in n else min(main_joints, key=lambda k: np.linalg.norm(src[k] - src[n]))]
+        if up >= 0:
+            solve(up)
+        takes[i] = n if n in dst else takes[up] if up >= 0 else 'pelvis'
+        moves[i] = limbs[n] if n in limbs else 'torso' if n in TORSO or up < 0 else moves[up]
+    for i in range(len(bones)):
+        solve(i)
+    torso = np.array([isinstance(m, str) for m in moves])
+    matrices, before = np.array([np.eye(4)[:3] if t else m for m, t in zip(moves, torso)]), np.zeros((len(bones), 3))
+    for i, n in enumerate(names):
+        shift = next((v for k, v in shifts.items() if n.endswith('_' + k)), None)
+        if shift is not None and np.abs(shift).max() > 2e-3:
+            before[i] = shift
+            matrices[i, :, 3] += matrices[i, :, :3] @ shift
+    return (matrices, torso, before, warp), {b.name: (i, takes[i]) for i, b in enumerate(bones)}
+
+
+def onto_other_rig(old, new):
+    """Every mesh of the game character `old` onto the armature `new`. Returns the meshes."""
+    moves, bones = bone_moves(old, new)
+    meshes = [o for o in bpy.data.objects if o.type == 'MESH' and o.find_armature() == old]
+    for o in meshes:
+        if o.data.users > 1:
+            o.data = o.data.copy()
+        world, me = np.array(o.matrix_world), o.data
+        n = len(me.vertices)
+        groups = [bones.get(g.name) for g in o.vertex_groups]
+        total, on, weights = np.zeros(n), [], {}
+        for v in me.vertices:
+            mine = [(groups[e.group], e.weight) for e in v.groups if e.group < len(groups) and groups[e.group] and e.weight > 0]
+            on.append(mine)
+            total[v.index] = sum(w for _, w in mine)
+            for (_, name), w in mine:
+                of = weights.setdefault(name, {})
+                of[v.index] = of.get(v.index, 0.0) + w
+        bare = total < 1e-6
+        J, W = np.zeros((n, max(map(len, on), default=0) or 1), int), np.zeros((n, max(map(len, on), default=0) or 1))
+        for i, mine in enumerate(on):
+            for k, ((bone, _), w) in enumerate(mine):
+                J[i, k], W[i, k] = bone, w / max(total[i], 1e-9)
+        corners, at, co = np.zeros(len(me.loops) * 3, 'f'), np.zeros(len(me.loops), np.int32), np.zeros(n * 3, 'f')
+        me.corner_normals.foreach_get('vector', corners)
+        me.loops.foreach_get('vertex_index', at)
+        if me.shape_keys:
+            o.shape_key_clear()
+        me.vertices.foreach_get('co', co)
+        P = co.reshape(-1, 3) @ world[:3, :3].T + world[:3, 3]
+        N = corners.reshape(-1, 3) @ np.linalg.inv(world[:3, :3])
+        new_co, _ = place(np, P, np.zeros_like(P), J, W, moves)
+        _, normals = place(np, P[at], N, J[at], W[at], moves)
+        new_co[bare], normals[bare[at]] = P[bare], N[bare[at]]
+        me.vertices.foreach_set('co', new_co.astype('f').ravel())
+        o.parent = None
+        o.matrix_world = Matrix.Identity(4)
+        me.update()
+        me.normals_split_custom_set([tuple(x) for x in normals.tolist()])
+        o.vertex_groups.clear()
+        for name, of in weights.items():
+            group = o.vertex_groups.new(name=name)
+            for i, w in of.items():
+                group.add([i], min(w / total[i], 1.0), 'REPLACE')
+        for m in [m for m in o.modifiers if m.type == 'ARMATURE']:
+            o.modifiers.remove(m)
+        o.modifiers.new('Armature', 'ARMATURE').object = new
+        o.parent = new
+        o.matrix_parent_inverse = new.matrix_world.inverted()
+        if bare.any():
+            note(f'{o.name}: {int(bare.sum())} vertices without bone weights stayed where they were')
+    kept = [o for o in bpy.data.objects if o.parent == old]
+    if not kept:
+        bpy.data.objects.remove(old)
+    return meshes
+
+
+def game_character(rigs):
+    """(its armature, the other one) when what is selected is a character of the game and there is another one, else None."""
+    chosen = [o for o in {*bpy.context.selected_objects, bpy.context.view_layer.objects.active} if o]
+    if any(o.type == 'MESH' and o.find_armature() not in rigs for o in chosen):
+        return None                    # (a new character, or a loose part of one)
+    mine = {o if o.type == 'ARMATURE' else o.find_armature() for o in chosen if o.type in ('MESH', 'ARMATURE')} & set(rigs)
+    if not mine or len(rigs) < 2:
+        return None
+    if len(mine) > 1:
+        stop('Parts of two game characters are selected. Select only the one that should move onto the other\'s skeleton\n'
+             '(one of its meshes is enough).')
+    others = [r for r in rigs if r not in mine]
+    if len(others) > 1:
+        stop('There are more than two game skeletons here: ' + ', '.join(r.name for r in rigs) + '.\nDelete the ones you do not need.')
+    return mine.pop(), others[0]
+
+
 def main():
-    if not bpy.data.filepath:
-        stop('Save the .blend file first (Ctrl+S): the textures are written next to it.')
     if bpy.context.mode != 'OBJECT':
         bpy.ops.object.mode_set(mode='OBJECT')
     rigs = [o for o in bpy.data.objects if o.type == 'ARMATURE' and 'l_upper_leg' in o.data.bones and 'headb' in o.data.bones]
+    pair = game_character(rigs)
+    if pair:
+        NOTES.clear()
+        names = pair[0].name, pair[1].name
+        meshes = onto_other_rig(*pair)
+        bpy.context.view_layer.update()
+        show([f'{names[0]}: its {len(meshes)} parts are on {names[1]} now, with the bones of that skeleton.',
+              '1. Delete what you do not want of either character. Keep the object names.',
+              '2. Export > glTF 2.0: format glTF Binary, Data > Mesh > Attributes ticked, nothing under Limit to.',
+              '3. In the app: File > Use a .glb instead of..., and choose who gets replaced.'] + ['! ' + n for n in NOTES])
+        return
+    if not bpy.data.filepath:
+        stop('Save the .blend file first (Ctrl+S): the textures are written next to it.')
     if not rigs:
         stop('No game rig here: import the .glb saved by the app (or ucmt export-mesh).')
     mesh, old = find_character(rigs)

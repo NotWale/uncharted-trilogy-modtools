@@ -153,6 +153,11 @@ class Texture:
     def read(self):
         return self.pak.read_data(self.data_off, self.size)
 
+    @property
+    def data_crc(self):
+        import zlib
+        return zlib.crc32(self.read())
+
 
 # ---- PS4 (GCN) tiling ----------------------------------------------------------------------------------------
 # Texture mips are stored in 1D-thin micro tiles: 8x8 elements (4x4-pixel blocks for BC formats) per tile, the
@@ -402,13 +407,25 @@ def _encode_bc1(rgb):
     return out.astype('<u4').tobytes()
 
 
+def encode_bgra(rgba):
+    return rgba[..., [2, 1, 0, 3]].tobytes()
+
+
+def encoder(fmt):
+    return {71: encode_bc1, 72: encode_bc1, 77: encode_bc3, 78: encode_bc3, 80: encode_bc4, 83: encode_bc5, 87: encode_bgra,
+            91: encode_bgra}.get(fmt)
+
+
+WRITABLE = {name for fmt, (name, _) in {**DXGI, **DXGI_UNCOMPRESSED}.items() if encoder(fmt)}
+
+
 def encode_chain(image_path, desc):
     """All mips of the full texture `desc`, encoded (linear, per level), from an image of the same size."""
     np, Image = _np()
-    encode = {71: encode_bc1, 72: encode_bc1, 77: encode_bc3, 78: encode_bc3, 80: encode_bc4, 83: encode_bc5}.get(desc.fmt)
+    encode = encoder(desc.fmt)
     if not encode:
-        raise ValueError(f'importing {desc.fmt_name} is not supported yet (only BC1, BC3, BC4 and BC5)')
-    im = Image.open(image_path).convert('RGBA' if encode is encode_bc3 else 'RGB')
+        raise ValueError(f'importing {desc.fmt_name} is not supported yet (only BC1, BC3, BC4, BC5 and BGRA)')
+    im = Image.open(image_path).convert('RGBA' if encode in (encode_bc3, encode_bgra) else 'RGB')
     if im.size != (desc.width, desc.height):
         print(f'  {os.path.basename(image_path)}: {im.size[0]}x{im.size[1]} resized to the game\'s {desc.width}x{desc.height}')
         im = im.resize((desc.width, desc.height), Image.LANCZOS)
@@ -450,6 +467,20 @@ def game_root_of(path):
     raise ValueError(f'{path}: not inside u1data/u2data/u3data of a game folder')
 
 
+def has_alpha(path):
+    _, Image = _np()
+    with Image.open(path) as im:
+        return 'A' in im.getbands() or 'transparency' in im.info
+
+
+def with_alpha_of(path, tex):
+    """The image with the transparency of a game texture."""
+    _, Image = _np()
+    im = Image.open(path).convert('RGB')
+    im.putalpha(texture_image(tex, 16384).convert('RGBA').getchannel('A').resize(im.size, Image.LANCZOS))
+    return im
+
+
 def cmd_make_mod(args):
     folder, base = os.path.dirname(os.path.abspath(args.pak)), os.path.splitext(os.path.basename(args.pak))[0]
     # Textures are looked up in the model, the --with ones, then its variants (hero-london-dirt-01, ...).
@@ -480,7 +511,12 @@ def cmd_make_mod(args):
             sys.exit(f'{img}: no texture named {stem} in {base} or its variants (names as export-tex writes them)')
         t, rels = next(iter(texs[stem].values()))
         dest = os.path.join('textures', stem + os.path.splitext(img)[1].lower())
-        if os.path.abspath(img) != os.path.abspath(os.path.join(args.mod, dest)):
+        if encoder(t.fmt) in (encode_bc3, encode_bgra) and not has_alpha(img):
+            dest = os.path.splitext(dest)[0] + '.png'
+            path = os.path.join(folder, rels[0].rsplit('/', 1)[-1])
+            with_alpha_of(img, Streams(path).find(t)[0] or t).save(os.path.join(args.mod, dest))
+            print(f'  {stem}: your image has no transparency, the game\'s own is kept')
+        elif os.path.abspath(img) != os.path.abspath(os.path.join(args.mod, dest)):
             shutil.copyfile(img, os.path.join(args.mod, dest))
         manifest['textures'] = [e for e in manifest['textures'] if e['key'] != t.key]
         manifest['textures'].append({'key': t.key, 'image': dest.replace(os.sep, '/'), 'pak': rels[0], 'paks': rels})
@@ -891,6 +927,12 @@ VERTEX_TYPES = {0x02: ('<f4', 4), 0x06: ('<f4', 3), 0x10: ('<f4', 2), 0x22: ('<f
 SKELETON_MAGIC = bytes.fromhex('06014841')
 
 
+def piece_number(name):
+    """...Prototype3.Submesh0..., or in some paks mp_hero_elena_divesuit_Prototype3_Submesh0: 3."""
+    found = re.search(r'(?:^|[._])Prototype(\d+)(?=[._]|$)', name)
+    return int(found[1]) if found else 0
+
+
 class Submesh:
     """One draw of GEOMETRY_1, with its arrays as numpy (positions in metres, Y up, bind pose)."""
 
@@ -903,8 +945,7 @@ class Submesh:
         self.name = pak.cstr(*name) if name else f'submesh{index}'
         self.material = pak.cstr(*pak.ptr(page, off + 0x48))
         self.short = self.material.split(',')[0].split('/')[-1]
-        lod = [p for p in self.name.split('.') if p.startswith('Prototype')]
-        self.lod = int(lod[0][9:]) if lod and lod[0][9:].isdigit() else 0      # (the number of its piece in the pak)
+        self.lod = piece_number(self.name)                                     # (the number of its piece in the pak)
         self.piece, self.far = '', False                                       # (set by read_submeshes)
         self.vertices, self.indices = u32(b, off + 0x20), u32(b, off + 0x24)
         n = self.vertices
@@ -957,8 +998,7 @@ def read_pieces(pak):
     found = {}
     for page, off, name in pak.items_of('FOREGROUND_SECTION_2'):
         ref = pak.ptr(page, off + 0x20)
-        ref = pak.cstr(*ref).split('.')[0] if ref else ''
-        found[int(ref[9:]) if ref.startswith('Prototype') and ref[9:].isdigit() else 0] = (name, (page, off))
+        found[piece_number(pak.cstr(*ref) if ref else '')] = (name, (page, off))
     names, out = {n for n, _ in found.values()}, {}
     for number, (name, at) in found.items():
         stem = re.fullmatch(r'(.+)-lod([1-9]\d*)', name)
@@ -975,6 +1015,8 @@ def read_submeshes(pak):
         arr = pak.ptr(page, d + 0x10)
         for i in range(u32(pak.page_data[page], d + 0x08) if arr else 0):
             m = Submesh(pak, arr[0], arr[1] + i * 0x88, i)
+            if len(pieces) == 1 and m.lod not in pieces:       # (elena-variation: the two numbers differ)
+                m.lod = next(iter(pieces))
             m.piece, m.far, _ = pieces.get(m.lod, ('', False, None))
             out.append(m)
     return out
@@ -1004,12 +1046,17 @@ def read_materials(pak):
                 slot, path = pak.ptr(tex[0], tex[1] + k * 40), pak.ptr(tex[0], tex[1] + k * 40 + 16)
                 if slot and path:
                     mat['textures'].append((pak.cstr(*slot).replace('g_tNdFetch', ''), pak.cstr(*path)))
+            before, base = '', True    # (one block per layer of the material, each sorted by name: the first is the base)
             for k in range(u32(b, m + 0x30) if par else 0):
                 e = par[1] + k * 24
                 name, val = pak.ptr(par[0], e), pak.ptr(par[0], e + 8)
                 n = u32(pak.page_data[par[0]], e + 16)
-                if name and val and 1 <= n <= 4:
-                    mat['params'].setdefault(pak.cstr(*name), list(struct.unpack_from(f'<{n}f', pak.page_data[val[0]], val[1])))
+                if not name:
+                    continue
+                text = pak.cstr(*name)
+                base, before = base and text.lower() > before, text.lower()
+                if val and 1 <= n <= 4 and (base or text not in ('g_colorBrightness1', 'g_colorTint1')):
+                    mat['params'].setdefault(text, list(struct.unpack_from(f'<{n}f', pak.page_data[val[0]], val[1])))
             out[pak.cstr(*pak.ptr(mp, m))] = mat
     return out
 
@@ -1073,6 +1120,22 @@ def find_skeleton(pak):
             if p.page_data[page][off + 0x50:off + 0x54] == ids[0]:
                 return Skeleton(p, page, off)
     return None
+
+
+def cloth_offset(body, cloth):
+    """How far hair and clothes that move as cloth stand from where the game shows them: their joints follow the body's joints of
+    the same name (headb_hair_cloth_fma: headb), which can sit elsewhere than in the file."""
+    np, _ = _np()
+    here, found = {n: i for i, n in enumerate(body.names)}, {}
+    for i, name in enumerate(cloth.names):
+        parts = name.split('_')
+        same = next((n for n in ('_'.join(parts[:k]) for k in range(len(parts), 0, -1)) if n in here), None)
+        if same and same != 'root':
+            found.setdefault(same, body.bind[here[same]][:3, 3] - cloth.bind[i][:3, 3])
+    if not found:
+        return np.zeros(3)
+    move = found['headb'] if 'headb' in found else np.median(np.array(list(found.values())), axis=0)
+    return move if np.abs(move).max() > 2e-3 else np.zeros(3)
 
 
 def texture_image(tex, max_size):
@@ -1421,8 +1484,33 @@ def read_glb(path):
         obj['made_of'] = np.array(made_of)
         if 'skin' in node:
             obj['joint_names'] = [doc['nodes'][j].get('name', '') for j in doc['skins'][node['skin']]['joints']]
+            obj['skin'] = node['skin']
         obj['moved_object'] = any(k in node for k in ('translation', 'rotation', 'scale', 'matrix'))
         out[node['name']] = obj
+    return out
+
+
+def glb_rigs(path):
+    """The skeletons of a .glb: [names, parents, bind], as a Rig has them."""
+    np, _ = _np()
+    with open(path, 'rb') as f:
+        data = f.read()
+    n = u32(data, 12)
+    doc, blob, out = json.loads(data[20:20 + n]), data[28 + n:], []
+    above = {c: i for i, node in enumerate(doc['nodes']) for c in node.get('children', [])}
+    for skin in doc.get('skins', []):
+        a = doc['accessors'][skin['inverseBindMatrices']]
+        v = doc['bufferViews'][a['bufferView']]
+        inv = np.frombuffer(blob, '<f4', a['count'] * 16, v.get('byteOffset', 0) + a.get('byteOffset', 0)).reshape(-1, 4, 4)
+        rig, place = Rig(None), {j: k for k, j in enumerate(skin['joints'])}
+        rig.names = [doc['nodes'][j].get('name', '') for j in skin['joints']]
+        rig.bind = list(np.linalg.inv(inv.transpose(0, 2, 1).astype(np.float64)))
+        for j in skin['joints']:
+            p = above.get(j)
+            while p is not None and p not in place:
+                p = above.get(p)
+            rig.parents.append(place[p] if p is not None else -1)
+        out.append(rig)
     return out
 
 
@@ -1503,6 +1591,8 @@ def mesh_change(m, obj, label, names):
     count = len(P)
     if '_UCMT_VID' in obj:
         raw = obj['_UCMT_VID'][:, 0].astype(np.float64)
+    elif obj.get('fresh'):             # (made by cmd_swap)
+        raw = np.full(count, -1.0)
     else:
         print(f'  ! {label}: no vertex numbers in the file (tick Data > Mesh > Attributes when exporting): '
               'the whole mesh is rebuilt from it')
@@ -1631,7 +1721,9 @@ def mesh_change(m, obj, label, names):
         keep[:, :3] = np.where(touched[v][:, None] & (length > 1e-3), flat / np.maximum(length, 1e-9), keep[:, :3])
         row[SEM_TANGENT] = np.where(fresh_uv[:, None], made, keep)
     for sem in m.streams:              # (vertex colours: new vertices get the usual one of the mesh)
-        if sem not in row:
+        if sem not in row and sem in obj.get('extra', {}):
+            row[sem] = obj['extra'][sem][use].astype(np.float64)
+        elif sem not in row:
             row[sem] = np.where(is_new[:, None], np.median(m.streams[sem], axis=0), m.streams[sem][v].astype(np.float64))
     if m.skin:
         fresh_skin = is_new | skin_new[use]
@@ -1805,6 +1897,10 @@ class NoRoom(Exception):
     pass
 
 
+class NoRoomLeft(SystemExit):
+    pass
+
+
 def unused_room(pak, meshes, rebuilt, removed):
     """[[page, start, end]]: where the arrays of rebuilt meshes lie, which nothing uses any more, and those of removed ones
     but for their first 3 vertices. Only up to the next place that any other pointer of the file leads to."""
@@ -1942,9 +2038,9 @@ def same_geometry(a, b):
         for x, y in zip(a, b))
 
 
-def add_model_to_mod(model, args, manifest):
+def add_model_to_mod(model, args, manifest, objects=None):
     np, _ = _np()
-    objects = read_glb(model)
+    fresh, objects = objects is not None, objects or read_glb(model)
     folder = os.path.dirname(os.path.abspath(args.pak))
     groups = {os.path.abspath(p): {} for p in args.with_pak}   # (nothing of these in the file: all of it goes)
     for name, obj in objects.items():
@@ -2003,14 +2099,22 @@ def add_model_to_mod(model, args, manifest):
                     targets.append(os.path.join(folder, f))
         if len(targets) > 1:
             print(f'  {base}: also applied to ' + ', '.join(os.path.basename(t)[:-4] for t in targets[1:]) + ' (same geometry)')
+        rels = [game_root_of(t)[1] for t in targets]
+        had = next((e for e in manifest.get('meshes', []) if e['paks'][0] == rels[0]), None) if fresh else None
+        if had:                        # (another character of this swap shares the file: its other pieces stay as they were made)
+            with np.load(os.path.join(args.mod, *had['data'].split('/'))) as z:
+                again = {k.split('_', 1)[0] for k in arrays}
+                arrays.update({k: z[k] for k in z.files if k.split('_', 1)[0] not in again})
+            far = sorted(set(far) | set(had.get('far', [])))
         dest = f'meshes/{stem}.{base}.npz'
         np.savez_compressed(os.path.join(args.mod, *dest.split('/')), **arrays)
-        rels = [game_root_of(t)[1] for t in targets]
         manifest['meshes'] = [e for e in manifest.get('meshes', []) if e['paks'][0] != rels[0]]
         manifest['meshes'].append({'data': dest, 'paks': rels, 'vertices': [m.vertices for m in meshes], 'far': far})
         entries += 1
     if not entries:
-        sys.exit(f'{model}: nothing differs from the game model')
+        sys.exit(f'{os.path.basename(model)}: nothing in it differs from the game model it was saved from ({", ".join(sorted(os.path.splitext(os.path.basename(p))[0] for p in groups))}).\n'
+                 'To show this character instead of another one, choose it in the app and click “Use instead of…”.\nFor an edited file: '
+                 'File > Use a .glb instead of…')
 
 
 def write_meshes(pak, meshes, arrays, removed, growers, key, out):
@@ -2127,7 +2231,7 @@ def plan_mesh_writes(game, mod, entry, writes, growers):
                 break
             except NoRoom as e:
                 if reuse:
-                    sys.exit(f'{pak.path}: this model has no room for {e} more bytes in one piece. Fewer vertices fit: '
+                    raise NoRoomLeft(f'{pak.path}: this model has no room for {e} more bytes in one piece. Fewer vertices fit: '
                              'Decimate the new character in Blender, or remove more of the game\'s model.')
         print(f'  {os.path.basename(rel)}: {edited} meshes changed in place, {rebuilt} rebuilt')
 
@@ -2156,6 +2260,666 @@ def submeshes(pak):
             lod = name.split('.')[1] if name.count('.') >= 2 else ''
             out.append((lod, name, mat, u32(eb, e + 0x20), u32(eb, e + 0x24), u32(eb, e + 0x28)))
     return out
+
+
+# ---- one character of the game instead of another ---------------------------------------------------------------
+# No Blender needed: the meshes of one character are moved onto the joints of the other and put into its objects, each into
+# the one that suits it best (hair into hair, skin into skin). Where several textures must share one, they become an atlas.
+
+SPEC_SLOTS = ('Mask4Map', 'g_tSpecMaskMap')
+SLOT_KINDS = {**{s: 'color' for s in COLOR_SLOTS}, **{s: 'normal' for s in NORMAL_SLOTS}, **{s: 'alpha' for s in ALPHA_SLOTS},
+              **{s: 'spec' for s in SPEC_SLOTS}, 'ExponentMap': 'exponent', 'AmbientOcclusionMap': 'ao'}
+NEUTRAL = {'color': (128, 128, 128), 'normal': (128, 128, 255), 'alpha': (255,) * 3, 'spec': (40,) * 3, 'exponent': (90,) * 3,
+           'ao': (255,) * 3}
+MATERIAL_KINDS = (('lash', r'lash|brow'), ('hair', r'hair|beard|ponytail|fur'), ('mouth', r'teeth|tooth|tongue|gum|mouth'),
+                  ('eyes', r'(^|[^a-z])eye'), ('skin', r'skin|head|face|arms|hands?([^a-z]|$)'))
+BODY = ('pelvis', 'headb', 'l_knee', 'r_knee', 'l_elbow', 'r_elbow')
+CHAIN = {'pelvis': 'spinea', 'spinea': 'spineb', 'spineb': 'spinec', 'spinec': 'spined', 'spined': 'neck', 'neck': 'headb',
+         **{f'{g}_{a}': f'{g}_{b}' for g in 'lr' for a, b in (
+             ('clavicle', 'shoulder'), ('shoulder', 'elbow'), ('elbow', 'wrist'), ('upper_leg', 'knee'), ('knee', 'ankle'),
+             *((f + i, f + j) for f in ('thumb', 'index', 'middle', 'ring', 'pinky') for i, j in ('ab', 'bc')))}}
+MAIN_JOINTS = set(CHAIN) | set(CHAIN.values()) | {f'{g}_ball' for g in 'lr'}
+TORSO = {'pelvis', 'spinea', 'spineb', 'spinec', 'spined', 'neck', 'l_clavicle', 'r_clavicle'}
+
+
+class Part:
+    """One mesh of a character with its textures."""
+
+    def __init__(self, m, base, material, textures, skeleton):
+        np, _ = _np()
+        self.m, self.base, self.material, self.skeleton = m, base, material, skeleton
+        self.slots = {}                # kind -> Texture (the first slot of a kind)
+        for slot, path in material['textures']:
+            t = textures.get(path[:-4] if path.endswith('.ndb') else path)
+            if t is not None and slot in SLOT_KINDS:
+                self.slots.setdefault(SLOT_KINDS[slot], t)
+        words = m.short.lower() + ' ' + ' '.join(safe_name(t.art_path).lower() for k, t in self.slots.items() if k == 'color')
+        self.kind = next((k for k, r in MATERIAL_KINDS if re.search(r, words)), 'other')
+        self.texture = self.slots['color'].key if 'color' in self.slots else (self.slots['alpha'].key if 'alpha' in self.slots
+                                                                             else m.material)
+        a, b, c = (m.streams[SEM_POS][m.tris.reshape(-1, 3)[:, k]].astype(np.float64) for k in range(3))
+        self.area = float(np.linalg.norm(np.cross(b - a, c - a), axis=1).sum() / 2)
+        self.name = f'{base}.{m.short.replace(":default", "").replace(":", "-")}.{m.index}'
+        p = material['params']
+        self.gain = np.array((p.get('g_colorTint1') or [1, 1, 1])[:3]) * (p.get('g_colorBrightness1') or [1])[0]
+
+    @property
+    def uv(self):
+        return self.m.streams.get(SEM_UV, self.m.streams.get(SEM_UV2))
+
+
+def character_parts(paths, only, level=0):
+    """[Part] of the pieces shown up close, one joint list of all their skeletons, and whether there is a simpler version.
+    level: 1, 2, ... = the versions made for further away, as far as there are any."""
+    np, _ = _np()
+    out, rig, simpler = [], Rig(None), False
+    files = [(path, pak, find_skeleton(pak)) for path, pak in ((p, Pak(p)) for p in paths)]
+    body = next((sk for _, _, sk in files if sk and 'pelvis' in sk.names), None)
+    for path, pak, sk in sorted(files, key=lambda f: f[2] is not None and 'pelvis' not in f[2].names):      # (cloth last)
+        base = os.path.splitext(os.path.basename(path))[0]
+        if sk is None:
+            continue
+        offset = cloth_offset(body, sk) if body and 'pelvis' not in sk.names else np.zeros(3)
+        sk.bind[:, :3, 3] += offset
+        first, textures, materials = rig.add(sk), {}, read_materials(pak)
+        for p, o, _ in pak.items_of('VRAM_DESC'):
+            t = Texture(pak, p, o)
+            textures[t.key] = t
+        shown = {}                     # piece -> the version of it to use
+        versions = [n for n, _, _ in read_pieces(pak).values()]
+        for name, far, _ in read_pieces(pak).values():
+            if far or base in only and name not in only[base]:
+                continue
+            stem = re.sub(r'-lod\d+$', '', name)
+            steps = [name] + sorted((n for n in versions if n != name and re.fullmatch(re.escape(stem) + r'-lod\d+', n)),
+                                    key=lambda n: int(n.rsplit('lod', 1)[1]))
+            simpler |= level + 1 < len(steps)
+            shown[steps[min(level, len(steps) - 1)]] = True
+        for m in read_submeshes(pak):
+            if m.piece not in shown or 'shadowblocker' in m.material or not m.skin or not m.indices:
+                continue
+            part = Part(m, base, materials.get(m.material, {'textures': [], 'params': {}}), textures, sk)
+            part.first, part.offset = first, offset
+            out.append(part)
+    return out, rig, simpler
+
+
+class EditedMesh:
+    """An object of a .glb in the shape of a Submesh. m: the game's mesh whose material it has."""
+
+    def __init__(self, m, obj, pick):
+        np, _ = _np()
+        tris = obj['tris'][pick[obj['tris'][:, 0]]]
+        use, tris = np.unique(tris, return_inverse=True)
+        self.tris = tris.reshape(-1).astype(np.int64)
+        self.vertices, self.indices = len(use), len(self.tris)
+        self.material, self.short, self.index, self.piece = m.material, m.short, m.index, m.piece
+        N = obj['NORMAL'][use].astype(np.float64)
+        self.streams = {SEM_POS: obj['POSITION'][use], SEM_NORMAL: N / np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-9)}
+        if 'TEXCOORD_0' in obj:
+            self.streams[SEM_UV] = obj['TEXCOORD_0'][use, :2]
+            if SEM_UV in m.streams and SEM_UV2 in m.streams:
+                self.streams[SEM_UV2] = obj.get('TEXCOORD_1', obj['TEXCOORD_0'])[use, :2]
+        J, W = [], []
+        for k in sorted(k for k in obj if k.startswith('JOINTS_')):
+            w = obj['WEIGHTS_' + k[7:]][use]
+            W.append(w.astype(np.float64) / (1 if w.dtype.kind == 'f' else np.iinfo(w.dtype).max))
+            J.append(obj[k][use].astype(np.int64))
+        J, W = np.concatenate(J, 1), np.concatenate(W, 1)
+        on = W > 1e-4
+        on[~on.any(1), 0] = True
+        W = np.where(on, np.maximum(W, 1e-4), 0)
+        self.skin = on.sum(1), J[on], W[on]
+
+
+def glb_parts(model, folder, level=0):
+    """[Part] of a .glb with objects of one or more characters of the game (<pak>.<material>.<number>, as export-mesh names them).
+    Each may stand on its own character's skeleton or on another one's (fit_character.py).
+    level: 1, 2, ... = parts that were not changed in Blender in their versions for further away. Also: whether there are simpler ones."""
+    np, _ = _np()
+    rigs, out, paks, skipped, far = glb_rigs(model), [], {}, [], []
+
+    def load(base):
+        if base not in paks:
+            path = os.path.join(folder, base + '.pak')
+            paks[base] = None
+            if os.path.isfile(path):
+                pak, textures = Pak(path), {}
+                for p, o, _ in pak.items_of('VRAM_DESC'):
+                    t = Texture(pak, p, o)
+                    textures[t.key] = t
+                paks[base] = read_submeshes(pak), read_materials(pak), textures
+        return paks[base]
+    objects = read_glb(model)
+    for name in objects:
+        load(name.split('.')[0])
+    clean = lambda m: re.sub(r'\.\d{3}$', '', m)
+    for name, obj in objects.items():
+        bits = name.split('.')
+        have = load(bits[0])
+        number = int(bits[2]) if have and len(bits) >= 3 and bits[2].isdigit() and int(bits[2]) < len(have[0]) else None
+        if 'skin' not in obj or not any(k.startswith('JOINTS_') for k in obj) or not len(obj['tris']):
+            skipped.append(f'{name} (no skeleton)')
+            continue
+        looks = sorted(set(obj['made_of'].tolist()))
+        for look in looks:             # (parts joined in Blender: each keeps the material it came with)
+            home = (bits[0], have[0][number]) if number is not None else None
+            if home is None or len(looks) > 1:
+                order = ([bits[0]] if have else []) + [b for b in paks if b != bits[0] and paks[b]]
+                home = next(((b, m) for b in order for m in paks[b][0] if m.short.replace(':default', '') == clean(look) and not m.far),
+                            home if home and len(looks) == 1 else None)
+            if home is None:
+                skipped.append(f'{name} (material {look})')
+                continue
+            base, m = home
+            if m.far and any(not x.far and x.short == m.short for x in paks[base][0]):
+                far.append(name)
+                continue
+            part = Part(EditedMesh(m, obj, obj['made_of'] == look), base, paks[base][1].get(m.material, {'textures': [], 'params': {}}),
+                        paks[base][2], None)
+            part.first, part.offset, part.rig = 0, np.zeros(3), rigs[obj['skin']]
+            out.append(part)
+    if far:
+        print(f'  ! {len(far)} objects are simpler versions for further away, left out: {", ".join(far[:4])}{" ..." if len(far) > 4 else ""}')
+    if skipped:
+        print('  ! Not from a character of this game, left out: ' + ', '.join(skipped))
+    if not out:
+        sys.exit(f'{os.path.basename(model)}: no part of a character of this game in it (objects must keep their names)')
+    simpler = False
+    for base in dict.fromkeys(p.base for p in out):
+        path = os.path.join(folder, base + '.pak')
+        near, rig, more = character_parts([path], {})
+        if not more or not all(b in rig.names for b in BODY):
+            continue
+        less, less_rig, more = character_parts([path], {}, level)
+        ways = {}
+        for k, p in enumerate(out):
+            twin = next((q for q in near if p.base == base and q.m.index == p.m.index), None)
+            low = [q for q in less if twin and q.m.short == twin.m.short]
+            if len(low) != 1 or sum(q.m.short == twin.m.short for q in near) != 1:
+                continue
+            if id(p.rig) not in ways:
+                ways[id(p.rig)] = joint_moves(rig, p.rig)
+            o = moved_part(twin, *ways[id(p.rig)], p.rig.names)
+            if len(o['tris']) * 3 != len(p.m.tris):
+                continue
+            was, now = o['POSITION'][o['tris']].mean(1), p.m.streams[SEM_POS][p.m.tris].reshape(-1, 3, 3).mean(1)
+            if max(np.abs(was.mean(0) - now.mean(0)).max(), np.abs(was.std(0) - now.std(0)).max()) > 2e-3:
+                continue               # (moved or resized in Blender: that has to stay)
+            simpler |= more
+            if level:
+                out[k] = low[0]
+                out[k].rig = less_rig
+    return out, simpler
+
+
+def body_shape(np, src, dst):
+    """How a body goes onto other joints and keeps its shape. src, dst: {joint: position}.
+    ({joint: 3x4 matrix} of head, arms, hands and legs, warp): what hangs on the joints of the torso takes warp(points), which
+    gives the new points and their 3x3 derivatives. The spine itself is not matched joint by joint, only hips, shoulders, neck
+    and head: every skeleton puts the joints between them somewhere else."""
+    both = [n for n in src if n in dst]
+    ends = [n for n in ('l_upper_leg', 'r_upper_leg', 'l_shoulder', 'r_shoulder', 'neck', 'headb') if n in both]
+    if len(ends) == 6:
+        front = np.cross(src['l_shoulder'] - src['r_shoulder'], src['neck'] - (src['l_upper_leg'] + src['r_upper_leg']) / 2)
+        front *= 0.1 / np.linalg.norm(front)               # (10 cm before and behind each joint: the body keeps its depth)
+        depth = -front, front
+        A = np.array([src[n] + d for n in ends for d in depth])
+        B = np.array([dst[n] + d for n in ends for d in depth])
+        k, T = len(A), np.concatenate([np.ones((len(A), 1)), A], 1)
+        S = np.block([[np.linalg.norm(A[:, None] - A[None], axis=2), T], [T.T, np.zeros((4, 4))]])
+        C = np.linalg.solve(S, np.concatenate([B - A, np.zeros((4, 3))]))
+
+        def warp(P):
+            D = P[:, None] - A[None]
+            r = np.linalg.norm(D, axis=2)
+            U = D / np.maximum(r, 1e-9)[:, :, None]
+            return (P + r @ C[:k] + C[k] + P @ C[k + 1:],
+                    np.eye(3) + np.einsum('kj,nkl->njl', C[:k], U) + C[k + 1:].T)
+    else:
+        go = dst['pelvis'] - src['pelvis'] if 'pelvis' in both else np.zeros(3)
+
+        def warp(P):
+            return P + go, np.repeat(np.eye(3)[None], len(P), 0)
+    out = {}
+
+    def pin(n, shape):
+        out[n] = np.concatenate([shape, (dst[n] - shape @ src[n])[:, None]], 1)
+
+    def limb(n, to, turn, girth=1.0):
+        """Turned (starting from `turn`) and stretched so that it ends at the next joint; (turn, stretch)."""
+        if to not in both:
+            pin(n, turn * girth)
+            return turn, girth
+        a, b = src[to] - src[n], dst[to] - dst[n]
+        la, lb = np.linalg.norm(a), np.linalg.norm(b)
+        if min(la, lb) < 1e-4:
+            pin(n, turn * girth)
+            return turn, girth
+        a, b = a / la, b / lb
+        c = turn @ a
+        v = np.cross(c, b)
+        x = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+        turn = (np.eye(3) + x + x @ x / max(1 + float(c @ b), 1e-3)) @ turn
+        long = min(max(lb / la, 0.5), 1.6)
+        pin(n, turn @ (girth * np.eye(3) + (long - girth) * np.outer(a, a)))
+        return turn, long
+    if 'headb' in both:
+        pin('headb', np.eye(3))
+    for g in ('l_', 'r_'):
+        turn = np.eye(3)
+        for n, to in (('upper_leg', 'knee'), ('knee', 'ankle')):
+            if g + n in both:
+                turn, _ = limb(g + n, g + to, turn)
+        for n in ('ankle', 'ball'):
+            if g + n in both:
+                pin(g + n, np.eye(3))
+        turn = np.eye(3)
+        for n, to in (('shoulder', 'elbow'), ('elbow', 'wrist')):
+            if g + n in both:
+                turn, _ = limb(g + n, g + to, turn)
+        w = g + 'wrist'
+        if w not in both:
+            continue
+        # The palm in one piece, as well as it fits the knuckles; then each finger from there
+        far = {n: np.linalg.norm(src[n] - src[w]) for n in both if n.startswith(g)}
+        inner = far.get(g + 'pinkya', 1) < 0.75 * far.get(g + 'ringa', 0)       # (that joint is in the palm on many hands)
+        knuckles = [n for n in (g + 'indexa', g + 'middlea', g + 'ringa', g + ('pinkyb' if inner else 'pinkya')) if n in both]
+        size = 1.0
+        if len(knuckles) > 2:
+            X, Y = np.array([src[n] - src[w] for n in knuckles]), np.array([dst[n] - dst[w] for n in knuckles])
+            U, _, V = np.linalg.svd(Y.T @ X)
+            turn = U @ np.diag([1, 1, np.sign(np.linalg.det(U @ V))]) @ V
+            size = float(min(max(np.sqrt((Y ** 2).sum() / (X ** 2).sum()), 0.75), 1.3))
+        pin(w, turn * size)
+        for f in ('thumb', 'index', 'middle', 'ring', 'pinky'):
+            t, longs = turn, []
+            for i, j in ('ab', 'bc'):
+                n = g + f + i
+                if n not in both:
+                    continue
+                if f == 'pinky' and i == 'a' and inner:
+                    out[n] = out[w]
+                    continue
+                t, long = limb(n, g + f + j, t, size)
+                longs.append(long)
+            n = g + f + 'c'
+            if n in both and longs:
+                a = src[n] - src[g + f + 'b']
+                a = a / max(np.linalg.norm(a), 1e-9)
+                pin(n, t @ (size * np.eye(3) + (sum(longs) / len(longs) - size) * np.outer(a, a)))
+    return out, warp
+
+
+def place(np, P, N, J, W, moves):
+    """Points and normals moved with their joints J (weights W). moves: (matrices, which joints take the warp of the torso,
+    what is added before that, the warp)."""
+    matrices, torso, before, warp = moves
+    M = (matrices[J] * (W * ~torso[J])[:, :, None, None]).sum(1)
+    out, L = np.einsum('nij,nj->ni', M[:, :, :3], P) + M[:, :, 3], M[:, :, :3].copy()
+    for s in np.unique(before[torso], axis=0):
+        w = (W * (torso & (before == s).all(1))[J]).sum(1)
+        on = w > 0
+        if on.any():
+            Q, D = warp(P[on] + s)
+            out[on] += w[on, None] * Q
+            L[on] += w[on, None, None] * D
+    turned = np.stack([np.cross(L[:, 1], L[:, 2]), np.cross(L[:, 2], L[:, 0]), np.cross(L[:, 0], L[:, 1])], 1)
+    normals = np.einsum('nij,nj->ni', turned, N)
+    return out, normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-9)
+
+
+def joint_moves(source, target):
+    """How what hangs on every joint of one rig goes to the other rig's joint of that name (see place), and that name; then the
+    free joints and the head's number."""
+    np, _ = _np()
+    plain_names = [re.sub(r'\.\d+$', '', n) for n in source.names]
+    at = {n: i for i, n in reversed(list(enumerate(target.names)))}
+    src, dst = [b[:3, 3] for b in source.bind], [b[:3, 3] for b in target.bind]
+    here = {n: i for i, n in reversed(list(enumerate(plain_names)))}
+    limbs, warp = body_shape(np, {n: src[i] for n, i in here.items() if n in MAIN_JOINTS},
+                             {n: dst[i] for n, i in at.items() if n in MAIN_JOINTS})
+    moves, names = [None] * len(src), [None] * len(src)        # (a matrix, or 'torso')
+    main = [i for n, i in here.items() if n in MAIN_JOINTS and n in at]
+    twin = {}                          # joint of cloth -> the body's joint it follows
+    shifts = {}                        # (hair_cloth_fma: how far from where the game shows it, see cloth_offset)
+    for i, n in enumerate(plain_names):
+        body = next((n[:k] for k in range(len(n), 0, -1) if n[k:k + 1] == '_' and n[:k] in here), None) if 'cloth' in n else None
+        if body and body != 'root':
+            shifts.setdefault(n[len(body) + 1:], {})[body] = src[here[body]] - src[i]
+            twin[i] = here[body]
+    shifts = {k: v.get('headb', np.median(np.array(list(v.values())), axis=0)) for k, v in shifts.items()}
+    loose = []                         # free joints of cloth and moving hair: they go with the nearest joint of the body
+
+    def solve(i):
+        if moves[i] is not None:
+            return
+        parent, n = twin.get(i, source.parents[i]), plain_names[i]
+        if parent >= 0:
+            solve(parent)
+        if n not in at and parent == here.get('pelvis') and 'cloth' in n:
+            near = min(main, key=lambda k: np.linalg.norm(src[k] - src[i]))
+            solve(near)
+            moves[i], names[i] = moves[near], names[near]
+            loose.append(i)
+            return
+        # (the face goes with the head and helpers with their limb, in one piece: those joints sit differently on every model)
+        names[i] = n if n in at else names[parent] if parent >= 0 else 'pelvis'
+        moves[i] = limbs[n] if n in limbs else 'torso' if n in TORSO or parent < 0 else moves[parent]
+    for i in range(len(src)):
+        solve(i)
+    children = {i for i in range(len(src)) if source.parents[i] in loose}
+    torso = np.array([isinstance(m, str) for m in moves])
+    matrices, before = np.array([np.eye(4)[:3] if t else m for m, t in zip(moves, torso)]), np.zeros((len(src), 3))
+    for i, n in enumerate(plain_names):
+        shift = next((v for k, v in shifts.items() if n.endswith('_' + k)), None)
+        if shift is not None and np.abs(shift).max() > 2e-3:
+            before[i] = shift
+            matrices[i, :, 3] += matrices[i, :, :3] @ shift
+    return (matrices, torso, before, warp), names, sorted(set(loose) | children), here['headb']
+
+
+def moved_part(part, moves, names, loose, head, target_names):
+    """The mesh as an object for mesh_change: standing on the other character's joints, weighted to its bones."""
+    np, _ = _np()
+    m = part.m
+    J, W = original_skin(m, int(m.skin[0].max()))
+    W /= np.maximum(W.sum(1, keepdims=True), 1e-9)
+    J += part.first
+    if part.kind == 'hair':
+        J[np.isin(J, loose)] = head
+    P = m.streams[SEM_POS].astype(np.float64) + part.offset
+    N = m.streams[SEM_NORMAL][:, :3].astype(np.float64)
+    obj = dict(zip(('POSITION', 'NORMAL'), place(np, P, N, J, W, moves)))
+    order = {n: i for i, n in reversed(list(enumerate(target_names)))}
+    table = np.array([order.get(n, order['pelvis']) for n in names])
+    B = table[J]
+    for k in range(1, B.shape[1]):     # (bones that became the same one: their weights together)
+        for q in range(k):
+            same = (B[:, q] == B[:, k]) & (W[:, k] > 0)
+            W[same, q] += W[same, k]
+            W[same, k] = 0
+    n = -(-B.shape[1] // 4) * 4
+    B, W = np.pad(B, ((0, 0), (0, n - B.shape[1]))), np.pad(W, ((0, 0), (0, n - W.shape[1])))
+    obj['skin'] = B.astype('<u2'), W.astype('<f4')
+    obj['tris'] = m.tris.reshape(-1, 3).astype(np.int64)
+    obj['uv'] = part.uv.astype(np.float64) if part.uv is not None else np.zeros((m.vertices, 2))
+    obj['uv2'] = m.streams[SEM_UV2].astype(np.float64) if SEM_UV2 in m.streams and SEM_UV in m.streams else obj['uv']
+    obj['extra'] = {s: a for s, a in m.streams.items() if s not in (SEM_POS, SEM_NORMAL, SEM_TANGENT, SEM_UV, SEM_UV2)}
+    return obj
+
+
+def by_texture(parts):
+    out = {}
+    for p in parts:
+        out.setdefault(p.texture, []).append(p)
+    return out
+
+
+def same_picture(a, b):
+    ta, tb = (next((g[0].slots[k] for k in ('color', 'alpha') if k in g[0].slots), None) for g in (a, b))
+    if ta is None or tb is None:
+        return False
+    return ta.key == tb.key or a[0].kind == b[0].kind != 'other' and safe_name(ta.art_path) == safe_name(tb.art_path) and \
+        (ta.width, ta.height, ta.data_crc) == (tb.width, tb.height, tb.data_crc)
+
+
+def pair_groups(source, target, fixed, pixels):
+    """{texture of the source: texture of the target} for whole groups of meshes that share one; None: nothing suits.
+    fixed: {target texture: source textures} already decided in this mod (another outfit with the same texture).
+    pixels(texture): how many it has."""
+    import math
+    out, load = {}, {}
+    for s in source:
+        done = next((t for t, had in fixed.items() if s in had and t in target), None)
+        if not done:                   # (the same picture, or another copy of it: teeth, eyes and lashes are shared by many)
+            done = next((t for t in target if t not in fixed and same_picture(source[s], target[t]) and
+                         target[t][0].kind != 'other'), None)
+        if done:
+            out[s] = done
+    area = lambda g: sum(p.area for p in g)
+    taken = set(out.values()) | set(fixed)
+
+    def main(group, attribute):        # what most of the surface is
+        return max({getattr(p, attribute) for p in group}, key=lambda k: sum(p.area for p in group if getattr(p, attribute) == k))
+    for s in sorted((s for s in source if s not in out), key=lambda s: -area(source[s])):
+        kind, clear = main(source[s], 'kind'), any('alpha' in p.slots for p in source[s])
+        best, value = None, 0
+        for t, group in target.items():
+            if t in taken or 'color' not in group[0].slots and 'alpha' not in group[0].slots:
+                continue
+            their, holes = main(group, 'kind'), any('alpha' in p.slots for p in group)
+            if kind == 'lash' and not holes:
+                continue
+            special = {'hair', 'lash', 'eyes', 'mouth'}
+            full = group[0].slots.get('color') or group[0].slots['alpha']
+            v = 100 + (30 if their == kind else 0 if (kind, their) == ('hair', 'lash') else -25 if their in special else 0) + (12 if holes == clear else -30) + \
+                1.5 * math.log2(pixels(full)) - 4 * load.get(t, 0) + (20 if same_picture(source[s], group) else 0)
+            if best is None or v > value:
+                best, value = t, v
+        out[s] = best
+        if best:
+            load[best] = load.get(best, 0) + 1
+    return out
+
+
+def tiles(weights):
+    """[(x, y, w, h)] of a unit square for the weights, the sides in sixteenths."""
+    order = sorted(range(len(weights)), key=lambda i: -weights[i])
+    out = [None] * len(weights)
+
+    def split(items, x, y, w, h):
+        if len(items) == 1:
+            out[items[0]] = (x, y, w, h)
+            return
+        cut = 1
+        total = sum(weights[i] for i in items)
+        while cut < len(items) - 1 and sum(weights[i] for i in items[:cut]) < total / 2:
+            cut += 1
+        side = max(w, h)
+        part = round(16 * side * min(0.75, max(0.25, sum(weights[i] for i in items[:cut]) / total))) / 16
+        part = min(max(part, 1 / 16), side - 1 / 16)
+        if w >= h:
+            split(items[:cut], x, y, part, h)
+            split(items[cut:], x + part, y, w - part, h)
+        else:
+            split(items[:cut], x, y, w, part)
+            split(items[cut:], x, y + part, w, h - part)
+    split(order, 0.0, 0.0, 1.0, 1.0)
+    return out
+
+
+EDGE = 1 / 128     # of a tile's side: border around each picture of an atlas, so that neighbours do not bleed in
+
+
+def uv_span(group):
+    """Where the UVs of meshes start and how far they go: the part of the picture that is used, or up to 4 repeats of it."""
+    np, _ = _np()
+    uv = np.concatenate([p.uv[np.unique(p.m.tris)] for p in group if p.uv is not None] or [np.zeros((1, 2))]).astype(np.float64)
+    low = np.floor(uv.min(0) * 64) / 64
+    span = np.maximum(np.ceil(uv.max(0) * 64) / 64 - low, 1 / 64)
+    whole = np.floor(uv.min(0) + 1e-3)
+    wide = span > 1
+    return np.where(wide, whole, low), np.where(wide, np.clip(np.ceil(uv.max(0) - whole - 1e-3), 1, 4), span)
+
+
+def swap_images(target, sources, place, streams, gains):
+    """{Texture of the target: Pillow image} for one group of target meshes. sources: [(group, Streams)] with their tiles."""
+    np, Image = _np()
+    out = {}
+    slots = {}
+    for p in target:
+        for kind, t in p.slots.items():
+            slots.setdefault(t.key, (kind, t))
+    for key, (kind, t) in slots.items():
+        full = streams.find(t)[0] or t
+        W, H = full.width, full.height
+        sheet = Image.new('RGB', (W, H), NEUTRAL[kind])
+        for (group, theirs), (x, y, w, h), gain in zip(sources, place, gains):
+            mine = next((p.slots[kind] for p in group if kind in p.slots), None)
+            x0, y0, tw, th = round(x * W), round(y * H), max(round(w * W), 1), max(round(h * H), 1)
+            if mine is None:
+                continue
+            im = texture_image(theirs.find(mine)[0] or mine, 4096).convert('RGB')
+            if kind == 'color' and np.abs(gain - 1).max() > 0.02:
+                a = np.asarray(im).astype(np.float32) / 255
+                a = np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4) * gain.astype(np.float32)
+                a = np.clip(a, 0, 1)
+                a = np.where(a <= 0.0031308, a * 12.92, 1.055 * a ** (1 / 2.4) - 0.055)
+                im = Image.fromarray((a * 255 + 0.5).astype(np.uint8))
+            if (w, h) == (1, 1):
+                sheet = im.resize((W, H), Image.LANCZOS)
+                continue
+            (lx, ly), (nx, ny) = uv_span(group)
+            nx, ny = nx / (1 - 2 * EDGE), ny / (1 - 2 * EDGE)      # (with the border; what lies outside wraps around)
+            lx, ly = lx - nx * EDGE, ly - ny * EDGE
+            k = min(1, 2 * max(tw / (nx * im.width), th / (ny * im.height)))
+            if k < 0.75:
+                im = im.resize((max(round(im.width * k), 1), max(round(im.height * k), 1)), Image.LANCZOS)
+            a = np.asarray(im)
+            cols = np.floor(np.arange(max(round(nx * im.width), 1)) + lx * im.width + 0.5).astype(int) % im.width
+            rows = np.floor(np.arange(max(round(ny * im.height), 1)) + ly * im.height + 0.5).astype(int) % im.height
+            sheet.paste(Image.fromarray(a[rows][:, cols]).resize((tw, th), Image.LANCZOS), (x0, y0))
+        out[key] = (t, sheet)
+    return out
+
+
+def cmd_swap(args):
+    for level in range(9):
+        try:
+            return swap(args, level)
+        except NoRoomLeft as e:
+            if e.simpler:
+                print('  ! That is too much for the file of the other character: a simpler version of the new one is used instead')
+                continue
+            sys.exit(f'{os.path.basename(args.to)}: the new character does not fit into this file, and there is no simpler version of it. '
+                     'Leave this one out.')
+
+
+def swap(args, level):
+    np, _ = _np()
+    folder = os.path.dirname(os.path.abspath(args.to))
+    if args.model:
+        source, simpler = glb_parts(args.model, folder, level)
+        rig = source[0].rig
+    else:
+        source, rig, simpler = character_parts([args.pak] + args.with_pak, chosen_pieces(args), level)
+    wanted = argparse.Namespace(piece=args.to_piece)
+    paths = [args.to] + args.to_with
+    target, their_rig, _ = character_parts(paths, chosen_pieces(wanted))
+    base = os.path.splitext(os.path.basename(args.to))[0]
+    target = [p for p in target if all(b in p.skeleton.names for b in BODY)]
+    if not source or not all(b in rig.names for b in BODY):
+        sys.exit(f'{os.path.basename(args.model or args.pak)}: not a character with a human skeleton')
+    if not target:
+        sys.exit(f'{base}: not a character with a human skeleton')
+    manifest_path = os.path.join(args.mod, 'mod.json')
+    manifest = {'format': 1, 'name': os.path.basename(os.path.abspath(args.mod)), 'textures': []}
+    if os.path.isfile(manifest_path):
+        with open(manifest_path, encoding='utf-8') as f:
+            manifest = json.load(f)
+    used = manifest.setdefault('swaps', {})                # target texture -> [[source texture, tile], ...]
+    mine, theirs = by_texture(source), by_texture(target)
+    ways = {}
+    for p in source:
+        p.rig = getattr(p, 'rig', rig)
+        if id(p.rig) not in ways:
+            if not all(b in p.rig.names for b in BODY):
+                sys.exit(f'{p.name}: its skeleton is not that of a person')
+            ways[id(p.rig)] = joint_moves(p.rig, their_rig)
+    streams = their_streams = Streams(args.to)
+
+    def pixels(t):
+        t = their_streams.find(t)[0] or t
+        return max(t.width * t.height, 1)
+    pairs = pair_groups(mine, theirs, {t: [s for s, _ in v] for t, v in used.items()}, pixels)
+    objects, images = {}, {}
+    for t, group in theirs.items():
+        inside = sorted((s for s in mine if pairs[s] == t), key=lambda s: -sum(p.area for p in mine[s]))
+        if not inside:
+            continue
+        ready = t in used
+        same = len(inside) == 1 and not ready and same_picture(mine[inside[0]], group)
+        if ready:
+            place = [tuple(next(p for s2, p in used[t] if s2 == s)) for s in inside]
+        else:
+            place = tiles([sum(p.area for p in mine[s]) ** 0.7 for s in inside])
+            if not same:
+                used[t] = [[s, list(p)] for s, p in zip(inside, place)]
+        homes, gains = {}, []
+        for s, (x, y, w, h) in zip(inside, place):
+            low, span = uv_span(mine[s])
+            for p in sorted(mine[s], key=lambda p: -p.area):
+                words = set(re.findall(r'[a-z]+', p.m.short.lower()))
+
+                def suits(q):
+                    return (q.m.material.split(',')[-1] == p.m.material.split(',')[-1]) + 2 * (q.kind == p.kind) + \
+                        2 * bool(words & set(re.findall(r'[a-z]+', q.m.short.lower())) - {'default', 'dirty', 'mp', 'main'}) + \
+                        2 * min(q.area, p.area) / max(q.area, p.area, 1e-9) - 6 * (('alpha' in q.slots) != ('alpha' in p.slots))
+                home = max(group, key=suits)
+                homes[id(p)] = home
+                o = moved_part(p, *ways[id(p.rig)], home.skeleton.names)
+                if (w, h) != (1, 1):
+                    inner = o['uv'] - low
+                    inner = np.where((inner > span + 1e-3) & (span >= 1), np.mod(inner, span), np.maximum(inner, 0)) / span
+                    o['uv'] = np.array([x, y]) + (EDGE + inner * (1 - 2 * EDGE)) * np.array([w, h])
+                    o['uv2'] = o['uv']
+                objects.setdefault(id(home), (home, []))[1].append((p, o))
+            first = max(mine[s], key=lambda p: p.area)
+            gains.append(first.gain / np.maximum(homes[id(first)].gain, 1e-3))
+        if not same and not ready:
+            images.update(swap_images(group, [(mine[s], streams) for s in inside], place, their_streams, gains))
+    left = [p.name for s, t in pairs.items() if t is None for p in mine[s]]
+    if left:
+        print('  ! Nothing on the other character suits these, they are left out: ' + ', '.join(left))
+    # one object per mesh of the other character
+    joined = {}
+    for home, parts in objects.values():
+        widest = max(o['skin'][0].shape[1] for _, o in parts)
+        J = np.concatenate([np.pad(o['skin'][0], ((0, 0), (0, widest - o['skin'][0].shape[1]))) for _, o in parts])
+        W = np.concatenate([np.pad(o['skin'][1], ((0, 0), (0, widest - o['skin'][1].shape[1]))) for _, o in parts])
+        first = np.cumsum([0] + [len(o['POSITION']) for _, o in parts])
+        obj = {'POSITION': np.concatenate([o['POSITION'] for _, o in parts]), 'NORMAL': np.concatenate([o['NORMAL'] for _, o in parts]),
+               'TEXCOORD_0': np.concatenate([o['uv'] for _, o in parts]), 'TEXCOORD_1': np.concatenate([o['uv2'] for _, o in parts]),
+               'tris': np.concatenate([o['tris'] + n for (_, o), n in zip(parts, first)]), 'joint_names': list(home.skeleton.names),
+               'made_of': np.concatenate([[p.m.short] * len(o['POSITION']) for p, o in parts]), 'moved_object': False, 'fresh': True,
+               'extra': {s: np.concatenate([o['extra'][s] for _, o in parts]) for s in home.m.streams
+                         if all(s in o['extra'] and o['extra'][s].shape[1] == home.m.streams[s].shape[1] for _, o in parts)}}
+        for k in range(widest // 4):
+            obj[f'JOINTS_{k}'], obj[f'WEIGHTS_{k}'] = J[:, k * 4:k * 4 + 4], W[:, k * 4:k * 4 + 4]
+        joined[home.name] = obj
+        print(f'  {", ".join(p.name for p, _ in parts)}  ->  {home.name}')
+    os.makedirs(os.path.join(args.mod, 'textures'), exist_ok=True)
+    where = {}
+    for path in paths:
+        pak = Pak(path)
+        for p, o, _ in pak.items_of('VRAM_DESC'):
+            where.setdefault(Texture(pak, p, o).key, []).append(game_root_of(path)[1])
+    for key, (t, im) in images.items():
+        stem = safe_name(t.art_path)
+        name, n = stem, 1
+        while any(e['image'] == f'textures/{name}.png' and e['key'] != key for e in manifest['textures']):
+            n += 1
+            name = f'{stem}-{n}'
+        im.save(os.path.join(args.mod, 'textures', name + '.png'), compress_level=3)
+        manifest['textures'] = [e for e in manifest['textures'] if e['key'] != key]
+        manifest['textures'].append({'key': key, 'image': f'textures/{name}.png', 'pak': where[key][0], 'paks': where[key]})
+        print(f'  texture {stem}: {im.width}x{im.height}')
+    for e in manifest['textures']:                         # (another outfit with the same texture: its small copy too)
+        e['paks'] += [r for r in where.get(e['key'], []) if r not in e['paks']]
+    old = argparse.Namespace(mod=args.mod, pak=args.to, with_pak=args.to_with, piece=args.to_piece, keep=[], keep_missing=False)
+    add_model_to_mod(f'swap-{safe_name(os.path.basename(args.model or args.pak))}.glb', old, manifest, joined)
+    game, first = game_root_of(args.to)
+    entry = next(e for e in manifest['meshes'] if e['paks'][0] == first)
+    try:
+        plan_mesh_writes(game, args.mod, entry, {}, {})
+    except NoRoomLeft as e:
+        e.simpler = simpler
+        raise
+    textures_for_variants(old, folder, manifest)
+    with open(manifest_path, 'w', encoding='utf-8') as f:
+        json.dump(manifest, f, indent=2)
+    print(f'Mod: {os.path.abspath(args.mod)} ({len(manifest["textures"])} textures, {len(manifest.get("meshes", []))} models)')
 
 
 def cmd_list(args):
@@ -2283,6 +3047,16 @@ def main(argv=None):
     p.add_argument('--keep-missing', action='store_true', help='objects missing from the .glb stay as they are '
                    '(default: they are removed from the model)')
     p.set_defaults(func=cmd_make_mod)
+    p = sub.add_parser('swap', help='make (or add to) a mod folder that shows one character of a game instead of another')
+    p.add_argument('mod', help='mod folder (created)')
+    p.add_argument('--pak', default='', help='the character to use')
+    p.add_argument('--model', default='', metavar='GLB', help='instead of --pak: a .glb with parts of one or more characters')
+    p.add_argument('--with', dest='with_pak', action='append', default=[], metavar='PAK', help='more models that belong to it')
+    p.add_argument('--piece', action='append', default=[], metavar='PAK:PIECE', help='only these pieces of them')
+    p.add_argument('--to', required=True, metavar='PAK', help='the character that gets replaced')
+    p.add_argument('--to-with', action='append', default=[], metavar='PAK', help='more models that belong to that one')
+    p.add_argument('--to-piece', action='append', default=[], metavar='PAK:PIECE', help='only these pieces of them')
+    p.set_defaults(func=cmd_swap)
     p = sub.add_parser('pack', help='pack mods into one .ucmod file the game loads (BB_MOD_PATCHES)')
     p.add_argument('--game', required=True, help='the game folder (with eboot.bin)')
     p.add_argument('-o', '--out', required=True, help='the .ucmod file to write')

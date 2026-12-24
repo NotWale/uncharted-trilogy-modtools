@@ -9,7 +9,7 @@ import sys
 import time
 import traceback
 
-from PySide6.QtCore import (QAbstractListModel, QFile, QModelIndex, QObject, QPointF, QProcess, QProcessEnvironment,
+from PySide6.QtCore import (QAbstractListModel, QFile, QItemSelectionModel, QModelIndex, QObject, QPointF, QProcess, QProcessEnvironment,
                             QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QGuiApplication, QIcon,
                            QImage, QKeySequence, QOffscreenSurface, QOpenGLContext, QPainter, QPainterPath, QPen, QPixmap, QSurfaceFormat)
@@ -355,7 +355,7 @@ class Row(QStyledItemDelegate):
 
 class Thumbs(QObject):
     """Small pictures for the list: read in the background, drawn when there is a moment, kept in the cache folder."""
-    SIZE, VERSION = 112, 2
+    SIZE, VERSION = 112, 4
 
     def __init__(self, window):
         super().__init__(window)
@@ -693,6 +693,81 @@ class PickModel(QDialog):
         return i.data(NAME) if i.isValid() else None
 
 
+class SwapDialog(QDialog):
+    """Which characters get replaced by the one on the stage."""
+
+    def __init__(self, window, title, rows, taken):
+        super().__init__(window)
+        self.setWindowTitle('Use instead of…')
+        self.resize(480, 700)
+        self.taken, self.picked, self.edited = {n.casefold() for n in taken}, {}, False
+        box = QVBoxLayout(self)
+        box.setSpacing(10)
+        head = QLabel(f'Show “{title}” instead of:', wordWrap=True)
+        head.setStyleSheet('font-size: 17px;')
+        box.addWidget(head)
+        search = SearchBox(placeholderText='Search')
+        box.addWidget(search)
+        self.entries = Entries()
+        self.entries.fill(rows)
+        self.view = make_list(self.entries, window)
+        self.view.setSelectionMode(QListView.SelectionMode.MultiSelection)
+        self.view.clicked.connect(self.click)
+        search.textChanged.connect(self.search)
+        box.addWidget(self.view, 1)
+        self.list = QLabel(wordWrap=True)
+        box.addWidget(self.list)
+        line = QHBoxLayout()
+        line.addWidget(QLabel('Name of the mod'))
+        self.name = QLineEdit(maxLength=60)
+        self.name.textEdited.connect(self.typed)
+        line.addWidget(self.name, 1)
+        box.addLayout(line)
+        self.note = QLabel(objectName='small', wordWrap=True)
+        box.addWidget(self.note)
+        b = QDialogButtonBox()
+        self.ok = b.addButton('Make mod', QDialogButtonBox.ButtonRole.AcceptRole)
+        self.ok.setObjectName('main')
+        b.addButton('Cancel', QDialogButtonBox.ButtonRole.RejectRole)
+        b.accepted.connect(self.accept)
+        b.rejected.connect(self.reject)
+        box.addWidget(b)
+        self.source = lib.valid_name(title.replace(',', '').replace(' ', '-').lower())
+        search.setFocus()
+        self.check()
+
+    def click(self, index):
+        name = index.data(NAME)
+        if self.view.selectionModel().isSelected(index):
+            self.picked[name] = index.data(Qt.ItemDataRole.DisplayRole) or name
+        else:
+            self.picked.pop(name, None)
+        self.check()
+
+    def search(self, text):
+        self.entries.search(text)
+        for k in range(self.entries.rowCount()):           # (what was clicked before stays chosen)
+            i = self.entries.index(k)
+            if i.data(NAME) in self.picked:
+                self.view.selectionModel().select(i, QItemSelectionModel.SelectionFlag.Select)
+
+    def typed(self):
+        self.edited = True
+        self.check()
+
+    def check(self):
+        self.list.setText('Click everybody you want replaced; every outfit is an entry of its own.' if not self.picked else
+                          'Replaced: ' + '  ·  '.join(self.picked.values()))
+        if not self.edited and self.picked:
+            self.name.setText(lib.valid_name(f'{self.source}-for-{next(iter(self.picked))}')[:60])
+        name = self.name.text().strip()
+        used = name.casefold() in self.taken
+        self.note.setText('There is a mod with this name already.' if used else
+                          'Clothes that move as cloth stand still, and outfits you leave out can look wrong when they share a texture '
+                          'with one you replace.')
+        self.ok.setEnabled(bool(self.picked) and bool(name) and lib.valid_name(name) == name and not used)
+
+
 def make_list(entries, window):
     view = QListView()
     view.setModel(entries)
@@ -987,6 +1062,7 @@ class Window(QMainWindow):
             i.addWidget(b)
             return b
         self.b_glb = button('Save as .glb', self.save_glb, 'With skeleton and textures, for Blender', True)
+        self.b_swap = button('Use instead of…', self.swap_character, 'Show this character in place of others, without Blender')
         self.b_import = button('Import edited .glb…', self.import_model, 'Put a model edited in Blender into a mod')
         self.b_replace = button('Replace image…', self.replace_texture, 'Put your own image into a mod', True)
         self.b_png = button('Save as .png', lambda: self.save_texture('png'))
@@ -995,7 +1071,7 @@ class Window(QMainWindow):
         self.b_share = button('Save .ucmod as…', self.share_mod, 'One file you can share')
         self.b_folder = button('Open folder', self.open_mod_folder)
         self.b_delete = button('Delete…', self.delete_mod)
-        self.kind_buttons = {'character': (self.b_import, self.b_glb), 'model': (self.b_import, self.b_glb),
+        self.kind_buttons = {'character': (self.b_import, self.b_glb, self.b_swap), 'model': (self.b_import, self.b_glb),
                              'texture': (self.b_replace, self.b_png, self.b_dds),
                              'mod': (self.b_rebuild, self.b_share, self.b_folder, self.b_delete)}
         body.addWidget(self.inspector)
@@ -1021,6 +1097,7 @@ class Window(QMainWindow):
             return a
         f = self.menus.addMenu('File')
         self.a_import = add(f, 'Import edited .glb…', self.import_model, 'Ctrl+I')
+        self.a_instead = add(f, 'Use a .glb instead of…', self.import_instead)
         add(f, 'Install .ucmod…', self.install_mod, 'Ctrl+O')
         f.addSeparator()
         self.a_save = add(f, 'Save selected…', self.save_current, 'Ctrl+S')
@@ -1492,6 +1569,27 @@ class Window(QMainWindow):
         if d.ok:
             self.tell(f'Saved: {path}')
 
+    def swap_character(self):
+        """A mod in which other characters look like the one on the stage."""
+        parts = self.shown_parts()
+        if not parts or not self.character:
+            return
+        if not self.character.get('human', self.item.get('human')):
+            QMessageBox.information(self, TITLE, 'This works for people only: they share one kind of skeleton.')
+            return
+        mine, me = {p[0] for p in parts}, self.current[1]
+        people = {c['id']: c for c in self.index['characters'] if c.get('human') and c['id'] != me}
+        people = {n: c for n, c in people.items() if not mine & {p[0] for p in lib.chosen_parts(c, [])}}
+        first = self.character['title'].split(',')[0]
+        rows = [r for r in self.rows_of('characters') if r[1] in people]
+        rows.sort(key=lambda r: people[r[1]]['title'].split(',')[0] != first)       # (other outfits of the same person on top)
+        d = SwapDialog(self, self.character['title'], rows, [m.name for m in self.mods])
+        if not d.exec():
+            return
+        name = d.name.text().strip()
+        pak, more = self.command_parts(parts)
+        self.make(name, [self.swap_command(name, ['--pak', pak, *more], people[n]) for n in d.picked], f'Making “{name}”')
+
     def save_texture(self, kind):
         item, name = self.item, self.current[1]
         path = self.ask_save(item['name'], kind)
@@ -1619,6 +1717,49 @@ class Window(QMainWindow):
             self.settings.save()
             self.import_glb(path)
 
+    def import_instead(self):
+        path, _ = QFileDialog.getOpenFileName(self, 'A character put together in Blender',
+                                              self.settings['last_open'] or os.path.join(lib.data_dir(), 'models'), 'Blender export (*.glb)')
+        if path:
+            self.settings['last_open'] = os.path.dirname(path)
+            self.settings.save()
+            self.swap_file(path)
+
+    def swap_file(self, path):
+        """A mod in which characters look like the parts in a .glb, which may come from several characters of the game."""
+        try:
+            names, _ = lib.glb_objects(path)
+        except (ValueError, OSError) as e:
+            QMessageBox.warning(self, TITLE, str(e))
+            return
+        models = self.index['models']
+        paks = list(dict.fromkeys(b[0] for b in (n.split('.') for n in names) if len(b) >= 3 and b[2].isdigit() and b[0] in models))
+        if not paks:
+            QMessageBox.warning(self, TITLE, f'No object in this file belongs to a character of {lib.GAMES[self.settings["game"]][0]}.\n\n'
+                                'Keep the names of the objects (like elena.leather.3). For a character from somewhere else, fit it with '
+                                'fit_character.py and use “Import edited .glb…”.')
+            return
+        people = {c['id']: c for c in self.index['characters'] if c.get('human')}
+        # (whose parts are in the file, on top)
+        rows = sorted((r for r in self.rows_of('characters') if r[1] in people),
+                      key=lambda r: not {p[0] for p in lib.chosen_parts(people[r[1]], [])} & set(paks))
+        d = SwapDialog(self, os.path.splitext(os.path.basename(path))[0], rows, [m.name for m in self.mods])
+        if d.exec():
+            name = d.name.text().strip()
+            self.make(name, [self.swap_command(name, ['--model', path], people[n]) for n in d.picked], f'Making “{name}”')
+
+    def swap_command(self, name, source, character):
+        to, others = self.command_parts(lib.chosen_parts(character, []))
+        return ['swap', os.path.join(lib.mods_dir(), name), *source, '--to', to] + [
+            {'--with': '--to-with', '--piece': '--to-piece'}.get(x, x) for x in others]
+
+    def is_mixed(self, have, doc):
+        """True for a .glb with parts of several characters, or of one that stands on the skeleton of another."""
+        used = {doc['skins'][n['skin']].get('name', '') for n in doc.get('nodes', []) if 'skin' in n and 'mesh' in n}
+        paks = set(have) | {n[:-4] for n in used if n.endswith('_rig') and n[:-4] in self.index['models']}
+        return len(paks) > 1 and not any(paks <= {p[0] for s in c['slots'] for o in s['options'] for p in o}
+                                         for c in self.index['characters'])
+
     def import_glb(self, path):
         try:
             names, doc = lib.glb_objects(path)
@@ -1634,6 +1775,9 @@ class Window(QMainWindow):
             QMessageBox.warning(self, TITLE, f'No object in this file belongs to a model of {lib.GAMES[self.settings["game"]][0]}.\n\n'
                                 'Start from a model saved with “Save as .glb”, and keep the names of its objects '
                                 '(like hero-london.shirt.8). New parts must be joined into one of them (Ctrl+J in Blender).')
+            return
+        if self.is_mixed(have, doc):
+            self.swap_file(path)
             return
         # What the file was saved from: the parts on the stage if they fit, else whole models.
         parts = self.shown_parts() if self.current and self.character else []
@@ -1672,7 +1816,7 @@ class Window(QMainWindow):
         if not path:
             return
         self.settings['last_open'] = os.path.dirname(path)
-        if item['fmt'] not in ('BC1_UNORM', 'BC1_UNORM_SRGB', 'BC5_UNORM'):
+        if item['fmt'] not in lib.ucmt.WRITABLE:
             QMessageBox.information(self, TITLE, f'This texture uses the format {item["fmt"]}, which cannot be written yet.')
             return
         d = ImportDialog(self, f'{os.path.basename(path)}  →  {item["name"]}', [m for m in self.mods if m.editable],

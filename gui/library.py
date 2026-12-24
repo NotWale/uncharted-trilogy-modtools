@@ -254,7 +254,7 @@ def find_game_dir(port):
 
 # ---- the index ------------------------------------------------------------------------------------------------------
 
-INDEX_VERSION = 4
+INDEX_VERSION = 5
 
 
 def actor_paks(game_dir, game):
@@ -536,7 +536,7 @@ class Library:
 
     def __init__(self, game_dir):
         self.game_dir = game_dir
-        self.streams = {}
+        self.streams, self.shifts, self.skeletons = {}, {}, {}
         self.images = {}     # (key, size) -> RGBA array, unpatched only
 
     def path(self, rel):
@@ -578,13 +578,26 @@ class Library:
         return self.image(tex, streams, size, patches), {
             'size': f'{use.width} x {use.height}', 'format': use.fmt_name, 'mips': use.mips}, use
 
+    def cloth_shift(self, body, rel):
+        """Moving hair and clothes stand where the body's joints are (see ucmt.cloth_offset)."""
+        if body is None or body == rel or 'cloth' not in rel.rsplit('/', 1)[-1]:
+            return 0
+        if (body, rel) not in self.shifts:
+            for r in (body, rel):
+                if r not in self.skeletons:
+                    self.skeletons[r] = ucmt.find_skeleton(ucmt.Pak(self.path(r)))
+            a, b = self.skeletons[body], self.skeletons[rel]
+            self.shifts[body, rel] = ucmt.cloth_offset(a, b).astype('f') if a and b and 'pelvis' not in b.names else 0
+        return self.shifts[body, rel]
+
     def model(self, parts_wanted, patches=None, size=1024, stop=lambda: False):
         """{'parts': [draw parts], 'info': {...}} of [(relative path, pieces or None for all), ...]. A part: interleaved
         position, normal, UV of its triangle corners (float32 x 8), colour, image index or None, alpha mode."""
         parts, images, number = [], [], {}
         info = {'triangles': 0, 'vertices': 0, 'materials': [], 'textures': [], 'bones': 0}
+        body = next((rel for rel, _ in parts_wanted if 'cloth' not in rel.rsplit('/', 1)[-1]), None)
         for rel, wanted in parts_wanted:
-            path = self.path(rel)
+            path, shift = self.path(rel), self.cloth_shift(body, rel)
             pak = patches.pak(self.game_dir, rel) if patches else ucmt.Pak(path)
             streams = self.streams_for(path)
             materials = ucmt.read_materials(pak)
@@ -606,7 +619,7 @@ class Library:
                 n = s[ucmt.SEM_NORMAL][:, :3] if ucmt.SEM_NORMAL in s else np.zeros((m.vertices, 3), 'f')
                 uv = s.get(ucmt.SEM_UV, s.get(ucmt.SEM_UV2))
                 uv = uv[:, :2] if uv is not None else np.zeros((m.vertices, 2), 'f')
-                data = np.concatenate([s[ucmt.SEM_POS][:, :3], n, uv], 1).astype('<f4')[corner]
+                data = np.concatenate([s[ucmt.SEM_POS][:, :3] + shift, n, uv], 1).astype('<f4')[corner]
                 mat = materials.get(m.material, {'textures': [], 'params': {}})
 
                 def slot(*names):

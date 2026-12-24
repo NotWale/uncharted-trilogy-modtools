@@ -23,6 +23,9 @@ packages are installed (Arch: `sudo pacman -S pyside6 python-numpy python-pillow
 - **Save as .glb** saves what you see, in one file with one skeleton. Edit it in Blender (keep the object names), then
   **Import edited .glb**, or drop the file on the window. For parts that are not in the file, the app asks whether to remove
   them in the game too. Then it builds the `.ucmod`.
+- **Use instead of…** shows the character on the stage in place of others of the same game, without Blender: pick one or more in
+  the list, and the app builds the mod. Every outfit is an entry of its own. When a character is too detailed for the file of the
+  other one, a simpler version of it is used. To keep a part of the old one, see *Mixing two game characters* below.
 - **Replace image** does the same for a texture; the image may have any name and size.
 - **My mods**: switch on what you want to play with. Two mods that edit the same model cannot be on together. A `.ucmod`
   from someone else: **File > Install .ucmod**, or drop it on the window.
@@ -95,7 +98,8 @@ python3 ucmt.py export-tex .../actor33/ps4/elena-yemen.pak --png --name tshirt
 ## Mods (texture replacement, originals untouched)
 
 Needs numpy and Pillow (`pip install numpy pillow`). BC1 and BC3 (colour), BC4 (masks) and BC5 (normal maps, green down as
-export-tex writes them). An image of another size is resized to the game's.
+export-tex writes them). An image of another size is resized to the game's. Save yours as a normal PNG. Where the game's
+texture has transparency and yours has none, the game's own is kept.
 
 ```
 
@@ -192,6 +196,20 @@ put together from shared parts, so replacing one also changes others that wear t
 
 What the game cannot do: the object is shown solid, so see-through hair or lashes get visible edges. Other outfits that
 share the replaced texture show the new one too while the mod is on.
+
+## Mixing two game characters
+
+Example: Uncharted 2's Elena in the diving suit, with the belt of her normal outfit. All people in a game have the same bone
+names, but the joints sit in different places (the diving suit is made for a taller body), so one has to be moved onto the
+other's skeleton first. `blender/fit_character.py` does that as well.
+
+1. In the app, save both as .glb (*Elena* and *Elena, Divesuit*). In Blender, new file, delete everything, import both.
+2. Click one mesh of the character that should move (the suit). Scripting tab > Open > blender/fit_character.py > Run.
+   All its parts stand on the other skeleton then, each still an object of its own.
+3. Delete what you do not want of either one. Keep the names of the objects.
+4. Adjust the rest. A belt made for thinner clothes is hidden inside thicker ones: Tab, A, then S to make it wider.
+5. Export > glTF 2.0: format glTF Binary, Data > Mesh > Attributes ticked.
+6. In the app: **File > Use a .glb instead of…**, and click every outfit to replace. Textures come along by themselves.
 
 Not yet: new materials or objects, animations, cube maps. Uncharted 3 is tested in the game,
 Uncharted 1 only as far as the finished .ucmod.
