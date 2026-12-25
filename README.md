@@ -2,7 +2,8 @@
 
 Two-way 3D model exporter/importer, texture editor, and Blender modding tool for Uncharted: The Nathan Drake Collection (PS4 / PC Port).
 This is built mainly for the Linux Port (unreleased) and Windows (though untested) of the Uncharted Trilogy by [Mevlock](https://github.com/Mevlock/uncharted_pc-dev).
-It works best with an edited version of the Port that accepts ucmods, but should work without it too.
+It works best with an edited version of the Port that accepts ucmods, but should work without it too. 
+I added the binaries of the moddable version, based on Mevlock's Release in the Release section.
 
 ## The app
 
@@ -233,3 +234,9 @@ It needs no skeleton of its own, only the weights of the part it replaces:
 Not yet: new materials or objects, animations, cube maps. Uncharted 3 is tested in the game,
 Uncharted 1 only as far as the finished .ucmod.
 Format notes: FORMAT.md.
+
+> **No game files are included.** You need your own decrypted dump of the collection, version 1.00 or 1.02:
+> EU/UK (CUSA02343), US (CUSA02320), EU/Russian (CUSA02344) or Spanish (CUSA02826); the EU single-game releases
+> (CUSA03280, CUSA03281, CUSA03282) work too. The folder holds eboot.bin, big2-ps4_Shipping.elf, big3-ps4_Shipping.elf,
+> sce_sys, u1data, u2data and u3data.
+> Not affiliated with Sony Interactive Entertainment or Naughty Dog.
