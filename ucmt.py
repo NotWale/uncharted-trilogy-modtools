@@ -2604,11 +2604,28 @@ def simplified(mesh, share):
     return out
 
 
-def lighter(part, share):
+def lighter(part, share, quick=False):
+    """quick: only the first of its triangles, to see how much room that many need."""
     import copy
     out = copy.copy(part)
-    out.m = simplified(part.m, share)
+    if not quick:
+        out.m = simplified(part.m, share)
+        return out
+    np, _ = _np()
+    mesh = out.m = copy.copy(part.m)
+    tris = part.m.tris.reshape(-1, 3)[:max(int(len(part.m.tris) / 3 * share), 1)]
+    use, tris = np.unique(tris, return_inverse=True)
+    counts, J, W = part.m.skin
+    starts = np.cumsum(counts) - counts
+    pick = np.concatenate([np.arange(starts[v], starts[v] + counts[v]) for v in use])
+    mesh.tris, mesh.vertices, mesh.indices = tris.reshape(-1).astype(np.int64), len(use), tris.size
+    mesh.streams, mesh.skin = {k: v[use] for k, v in part.m.streams.items()}, (counts[use], J[pick], W[pick])
     return out
+
+
+def dense_parts(source):
+    """Numbers of the parts to simplify when there is no room: new ones, and the game's own with much more in them than before."""
+    return [k for k, p in enumerate(source) if p.m.vertices > 300 and (p.label or p.own or p.m.vertices > 1.3 * getattr(p, 'was', 1e9))]
 
 
 _GLB_PARTS = {}                        # (the pictures are compared once, not for every outfit and level)
@@ -2751,7 +2768,7 @@ def read_glb_parts(model, folder):
             if changed[base, look]:
                 part.own = changed[base, look]
                 part.texture += '|' + look
-        part.first, part.offset, part.rig = 0, np.zeros(3), rigs[obj['skin']]
+        part.first, part.offset, part.rig, part.was = 0, np.zeros(3), rigs[obj['skin']], m.vertices
         part.name = name if len({n[2] for n in found if n[0] == name}) == 1 else f'{name} ({clean(look)})'
         out.append(part)
     if far:
@@ -3134,40 +3151,106 @@ def swap_images(target, sources, place, streams, gains, own):
 
 
 def cmd_swap(args):
-    # What does not fit gets simpler step by step: dense new parts first, then the game's parts by their versions for further away
-    steps = [(0, 1.0), (0, 0.7), (0, 0.5), (0, 0.35), (0, 0.25), (1, 1.0), (1, 0.5), (1, 0.25), (1, 0.18), (2, 0.25), (3, 0.25), (3, 0.15)] \
-        if args.model else [(k, 1.0) for k in range(9)]
-    done = set()
-    for k, (level, share) in enumerate(steps):
-        try:
-            return swap(args, level, share, done)
-        except NoRoomLeft as e:
-            if str(e) and k + 1 < len(steps):
+    who = os.path.basename(args.to)
+    if not args.model:
+        for level in range(9):
+            try:
+                return swap(args, level)
+            except NoRoomLeft as e:
+                if not e.simpler:
+                    break
                 print('  ! That is too much for the file of the other character: a simpler version of the new one is used instead')
-            if not args.model and not e.simpler:
-                break
-    sys.exit(f'{os.path.basename(args.to)}: the new character does not fit into this file, not even in a simpler version. '
-             'Leave this one out' + (', or use the Decimate modifier in Blender.' if args.model else '.'))
+        sys.exit(f'{who}: the new character does not fit into this file, and there is no simpler version of it. Leave this one out.')
+    try:
+        return swap(args)
+    except NoRoomLeft:
+        print(f'  ! That is too much for {who}. Looking how much fits...', flush=True)
+    folder = os.path.dirname(os.path.abspath(args.to))
+    parts = glb_parts(args.model, folder)[0]
+    parts = [parts[k] for k in dense_parts(parts)]
+    share, shares = 0, []
+    # The new parts are simplified first; when that is not enough, the game's parts are taken in their versions for further away
+    for level, least in enumerate((0.25, 0.2, 0.15, 0.12)) if parts else ():
+        share = room_for(args, level)
+        shares.append(share)
+        if share < least:
+            continue
+        for less in (0.96, 0.85, 0.7):
+            try:
+                swap(args, level, share * less)
+                print('\n'.join(advice(parts, shares, who, True)))
+                return
+            except NoRoomLeft:
+                pass
+    sys.exit('\n'.join(advice(parts, shares, who, False)))
 
 
-def swap(args, level, share, tried):
+def room_for(args, level):
+    """The share of the triangles of the dense parts that fits into the other character's file (0: not even without them)."""
+    import contextlib
+    import tempfile
+    lo, hi = 0.0, 1.0
+    with tempfile.TemporaryDirectory() as folder:
+        def fits(share):
+            trial = argparse.Namespace(**vars(args))
+            trial.mod = os.path.join(folder, 'trial')
+            os.makedirs(trial.mod, exist_ok=True)
+            if os.path.isfile(os.path.join(args.mod, 'mod.json')):
+                shutil.copyfile(os.path.join(args.mod, 'mod.json'), os.path.join(trial.mod, 'mod.json'))
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    swap(trial, level, share, True)
+                return True
+            except NoRoomLeft:
+                return False
+        if not fits(0.01):
+            return 0.0
+        for _ in range(7):
+            middle = (lo + hi) / 2
+            lo, hi = (middle, hi) if fits(middle) else (lo, middle)
+    return lo
+
+
+def advice(parts, shares, who, done):
+    """What to tell somebody whose new parts have too many vertices."""
+    total = sum(p.m.vertices for p in parts)
+    share = next((x for x in shares if x >= 0.03), 0) * 0.95
+    if not share:
+        return [f'{who}: this does not fit into the file of that character' + (
+            f', not even with much simpler new parts (they have {total:,} vertices now).' if parts else
+            ', and there is nothing new in the .glb that could be made simpler.') + ' Leave this one out, or remove more parts in Blender.']
+
+    def round_down(n):
+        return max(int(n) // 100 * 100, 100)
+    ratio = share                  # (the vertices along UV seams stay, so fewer triangles are needed than the share of vertices)
+    for _ in range(4):
+        there = sum(simplified(p.m, ratio).vertices for p in parts)
+        if there <= total * share * 1.02:
+            break
+        ratio = max(ratio * total * share / there * 0.97, 0.01)
+    out = [('  ! To decide yourself what gets simpler' if done else f'{who}: the new parts have too many vertices, even for the simplest version the app '
+            'would make by itself. To make it fit') + f', use the Decimate modifier in Blender with a ratio of about {max(ratio, 0.01):.2f}:',
+           f'      vertices now {total:,}, room for about {round_down(total * share):,} ({total - round_down(total * share):,} too many)']
+    if len(parts) > 1:
+        out += [f'      {p.name}: {p.m.vertices:,} -> about {round_down(p.m.vertices * share):,}'
+                for p in sorted(parts, key=lambda p: -p.m.vertices)[:12]]
+    return out + ['      (Blender shows fewer vertices than counted here, because the export splits them along UV seams: go by the ratio.',
+                  '      Import the .glb again afterwards: if it is still a little too much, the app simplifies the rest by itself)']
+
+
+def swap(args, level=0, share=1.0, quick=False):
+    """share: the dense new parts get this share of their triangles. quick: only whether it fits, without textures."""
     np, _ = _np()
     folder = os.path.dirname(os.path.abspath(args.to))
     if args.model:
         source, simpler, notes = glb_parts(args.model, folder, level)
-        for x in notes if not level else ():
+        for x in notes if not level and share == 1 else ():
             print('  ' + ('' if x.startswith('!') else '- ') + x)
         rig = source[0].rig
-        # (only what is much denser than the game's own parts: a few thousand vertices are what a body has)
-        dense = [k for k, p in enumerate(source) if (p.label or p.own) and p.m.vertices > 2500] if share < 1 else []
-        state = tuple((p.m.index, p.m.vertices) for p in source), share if dense else 1.0
-        if state in tried:             # (nothing got simpler by this step)
-            raise NoRoomLeft('')
-        tried.add(state)
-        for k in dense:
+        for k in dense_parts(source) if share < 1 else ():
             before = source[k].m.vertices
-            source[k] = lighter(source[k], share)
-            print(f'  ! {source[k].name}: simplified from {before} to {source[k].m.vertices} vertices to make it fit')
+            source[k] = lighter(source[k], share, quick)
+            print(f'  ! {source[k].name}: simplified from {before:,} to {source[k].m.vertices:,} vertices to make it fit')
     else:
         source, rig, simpler = character_parts([args.pak] + args.with_pak, chosen_pieces(args), level)
     wanted = argparse.Namespace(piece=args.to_piece)
@@ -3245,7 +3328,7 @@ def swap(args, level, share, tried):
                 objects.setdefault(id(home), (home, []))[1].append((p, o))
             first = max(mine[s], key=lambda p: p.area)
             gains.append(first.gain / np.maximum(homes[id(first)].gain, 1e-3))
-        if not same and not ready:
+        if not same and not ready and not quick:
             images.update(swap_images(group, [(mine[s], streams) for s in inside], place, their_streams, gains, own))
     left = [p.name for s, t in pairs.items() if t is None for p in mine[s]]
     if left:
@@ -3285,6 +3368,10 @@ def swap(args, level, share, tried):
         print(f'  texture {stem}: {im.width}x{im.height}')
     for e in manifest['textures']:                         # (another outfit with the same texture: its small copy too)
         e['paks'] += [r for r in where.get(e['key'], []) if r not in e['paks']]
+    if any(len(o['POSITION']) > 65535 for o in joined.values()):       # (as many as one mesh can have)
+        e = NoRoomLeft('')
+        e.simpler = simpler
+        raise e
     old = argparse.Namespace(mod=args.mod, pak=args.to, with_pak=args.to_with, piece=args.to_piece, keep=[], keep_missing=False)
     add_model_to_mod(f'swap-{safe_name(os.path.basename(args.model or args.pak))}.glb', old, manifest, joined)
     game, first = game_root_of(args.to)
@@ -3294,6 +3381,8 @@ def swap(args, level, share, tried):
     except NoRoomLeft as e:
         e.simpler = simpler
         raise
+    if quick:
+        return
     textures_for_variants(old, folder, manifest)
     with open(manifest_path, 'w', encoding='utf-8') as f:
         json.dump(manifest, f, indent=2)

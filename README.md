@@ -26,6 +26,9 @@ packages are installed (Arch: `sudo pacman -S pyside6 python-numpy python-pillow
 - **Use instead of…** shows the character on the stage in place of others of the same game, without Blender: pick one or more in
   the list, and the app builds the mod. Every outfit is an entry of its own. When a character is too detailed for the file of the
   other one, a simpler version of it is used. To keep a part of the old one, see *Mixing two game characters* below.
+- **A new model with too many vertices** is simplified until it fits. The app then says how many vertices there is room for, and
+  which ratio to give the Decimate modifier in Blender if you want to choose yourself what gets simpler (put it above the
+  Armature modifier, and apply it). If even the simplified model would not fit, it stops and says the same numbers.
 - **Replace image** does the same for a texture; the image may have any name and size.
 - **My mods**: switch on what you want to play with. Two mods that edit the same model cannot be on together. A `.ucmod`
   from someone else: **File > Install .ucmod**, or drop it on the window.
@@ -221,11 +224,13 @@ character. New parts need bone weights. When a new part is too dense for the gam
 
 ### A model without bones
 
-It needs no skeleton of its own, only the weights of the part it replaces:
+It needs no skeleton of its own, only the weights of the character it stands on. `blender/copy_weights.py` copies them; the
+shape of the model stays. (Not **Armature Deform > With Automatic Weights**: that takes the game's helper bones at the
+thighs, knees and shoulders for normal ones, and legs tear or bend wrongly.)
 
-1. In Blender, put it over the old part in the same pose, then Ctrl+A > All Transforms.
-2. Add the modifier Data Transfer to it. Source: the old part. Vertex Data > Vertex Groups, Nearest Face Interpolated.
-   Generate Data Layers, then apply it.
+1. In Blender, import the game character and put the new model over it: same size, same pose.
+2. Select the new model. Scripting tab > Open > blender/copy_weights.py > Run. Turn a leg and an arm in Pose Mode to test it.
+   To copy from certain parts only, Shift+click those as well (the game's hair for new hair).
 3. Name its UV map `UVMap`, and press + once for `UVMap.001`.
 4. Click the old part, Tab, A, X > Vertices, Tab. Click the new model, Ctrl+click the empty part last, Ctrl+J. Its own
    material and picture stay.
